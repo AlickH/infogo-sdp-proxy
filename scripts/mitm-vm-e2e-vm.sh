@@ -183,7 +183,7 @@ result tunnel_connected="$CONNECTED"
 scutil --nc list > "$EVID/03-vpn-connected.txt" 2>&1 || true
 if [ "$CONNECTED" != "1" ]; then
     pgrep -fl Flame > "$EVID/03-process.txt" 2>&1 || true
-    tail -40 "$GROUP/sdpne.log" > "$EVID/03-ne-tail.txt" 2>&1 || true
+    tail -40 "$GROUP/flame-ne.log" > "$EVID/03-ne-tail.txt" 2>&1 || true
     log "隧道未连上，终止"
     exit 1
 fi
@@ -209,7 +209,7 @@ if [ -f "$CA" ]; then
 else
     result ca_generated=fail
     log "CA 没有生成"
-    tail -60 "$GROUP/sdpne.log" > "$EVID/04-ne-tail.txt" 2>&1 || true
+    tail -60 "$GROUP/flame-ne.log" > "$EVID/04-ne-tail.txt" 2>&1 || true
     exit 1
 fi
 
@@ -224,7 +224,7 @@ grep -q "SDP-ORIGIN path=/hello" "$EVID/10-tun-body.html" 2>/dev/null \
     && result tun_upstream_body=ok || result tun_upstream_body=mismatch
 head -c 200 "$EVID/10-tun-body.html" > "$EVID/10-tun-body-head.txt" 2>/dev/null || true
 
-grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/sdpne.log" | tail -30 > "$EVID/10b-ne-after-tun.txt" 2>&1 || true
+grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/flame-ne.log" | tail -30 > "$EVID/10b-ne-after-tun.txt" 2>&1 || true
 log "== 7. 客户端看到的证书 issuer =="
 printf '' | openssl s_client -connect $TEST_HOST:443 -servername $TEST_HOST -CAfile "$CA" >"$EVID/11-sclient.txt" 2>&1
 ISSUER=$(openssl x509 -in <(printf '' | openssl s_client -connect $TEST_HOST:443 -servername $TEST_HOST 2>/dev/null) -noout -issuer 2>/dev/null || true)
@@ -277,7 +277,7 @@ proxy_code=$(curl -x http://127.0.0.1:11096 --cacert "$CA" --max-time 30 -sS \
     -o "$EVID/15-sysproxy-body.html" -w '%{http_code}' https://$TEST_HOST/sysproxy 2>"$EVID/15-sysproxy.err")
 result sysproxy_status="$proxy_code"
 
-grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/sdpne.log" | tail -40 > "$EVID/15b-ne-after-proxy.txt" 2>&1 || true
+grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/flame-ne.log" | tail -40 > "$EVID/15b-ne-after-proxy.txt" 2>&1 || true
 
 log "== 11.5 长尾场景（大 body / POST / gzip / 并发）=="
 # 1) 大 body：完整性用源站给的 X-Sha256 校验
@@ -453,9 +453,9 @@ recs=$(grep -c "status=" "$EVID/16-capture.txt" 2>/dev/null || echo 0)
 result capture_records="$recs"
 
 log "== 13. NE 日志里的 MITM 行 =="
-grep -a "mitm\|MITM" "$GROUP/sdpne.log" 2>/dev/null | tail -40 > "$EVID/17-ne-mitm.log" || true
+grep -a "mitm\|MITM" "$GROUP/flame-ne.log" 2>/dev/null | tail -40 > "$EVID/17-ne-mitm.log" || true
 
-tail -600 "$GROUP/sdpne.log" > "$EVID/19-ne-tail.txt" 2>&1 || true
+tail -600 "$GROUP/flame-ne.log" > "$EVID/19-ne-tail.txt" 2>&1 || true
 pkill -f mitm-vm-socks5-relay.py >/dev/null 2>&1 || true
 sleep 1
 

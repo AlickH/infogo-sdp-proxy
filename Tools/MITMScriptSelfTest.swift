@@ -19,11 +19,11 @@ struct MITMScriptSelfTest {
     private static func call(_ js: OpaquePointer?, _ fn: String, _ json: String)
         -> (String?, String?) {
         var error: UnsafeMutablePointer<CChar>?
-        let result = SDPJSCallJSON(js, fn, json, &error)
+        let result = FlameJSCallJSON(js, fn, json, &error)
         let text = result.map { String(cString: $0) }
-        if let result { SDPJSFreeString(result) }
+        if let result { FlameJSFreeString(result) }
         let message = error.map { value -> String in
-            defer { SDPJSFreeString(value) }
+            defer { FlameJSFreeString(value) }
             return String(cString: value)
         }
         return (text, message)
@@ -32,9 +32,9 @@ struct MITMScriptSelfTest {
     private static func create(_ source: String, memory: Int = 8 * 1024 * 1024,
                                time: Double = 0.1) -> (OpaquePointer?, String?) {
         var error: UnsafeMutablePointer<CChar>?
-        let js = SDPJSCreate(source, memory, time, &error)
+        let js = FlameJSCreate(source, memory, time, &error)
         let message = error.map { value -> String in
-            defer { SDPJSFreeString(value) }
+            defer { FlameJSFreeString(value) }
             return String(cString: value)
         }
         return (js, message)
@@ -87,12 +87,12 @@ struct MITMScriptSelfTest {
             let rheaders = resp["headers"] as? [String: Any] ?? [:]
             check("响应头改写", rheaders["X-Script-Resp"] as? String == "yes",
                   "\(rheaders)")
-            SDPJSFree(js)
+            FlameJSFree(js)
         }
 
         let (bad, badError) = create("function processRequest(ctx) { this is not js }")
         check("语法错误被拒", bad == nil && (badError?.isEmpty == false), badError ?? "")
-        if let bad { SDPJSFree(bad) }
+        if let bad { FlameJSFree(bad) }
 
         let (loop, loopError) = create(
             "function processRequest(ctx) { while (true) {} }", time: 0.05)
@@ -102,7 +102,7 @@ struct MITMScriptSelfTest {
             let elapsed = Date().timeIntervalSince(started)
             check("死循环被超时终止", out == nil && error != nil && elapsed < 2,
                   "out=\(out ?? "nil") err=\(error ?? "nil") t=\(elapsed)")
-            SDPJSFree(loop)
+            FlameJSFree(loop)
         } else {
             check("死循环脚本加载", false, loopError ?? "")
         }
@@ -114,7 +114,7 @@ struct MITMScriptSelfTest {
             let (out, error) = call(oom, "processRequest", json(["url": "x"]))
             check("内存上限生效", out == nil && error != nil,
                   "out=\(out ?? "nil") err=\(error ?? "nil")")
-            SDPJSFree(oom)
+            FlameJSFree(oom)
         } else {
             check("内存脚本加载", false, oomError ?? "")
         }

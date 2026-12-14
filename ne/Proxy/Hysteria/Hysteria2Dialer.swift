@@ -55,7 +55,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     /// realm 打洞是「一次性、可共享」的重操作：所有拨号/UDP 会话排队等同一个
     /// 结果，避免并发打洞互相踩 NAT 映射。
     private let realmLock = NSLock()
-    private let realmQueue = DispatchQueue(label: "com.alick.sdp.hysteria2.realm")
+    private let realmQueue = DispatchQueue(label: "com.alick.flame.hysteria2.realm")
     private var realmTunnel: Hysteria2RealmTunnel?
     private var realmStarting = false
     private var realmWaiters: [@Sendable (Result<Hysteria2RealmTunnel, Error>) -> Void] = []

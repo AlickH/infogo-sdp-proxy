@@ -262,7 +262,7 @@ run_hy2() {
     echo "==> hy2 $label stack=$stack server=$server_port${ports:+ hops=$ports}"
     rm -f "$D/qlog-hy2-$label.jsonl"
     HQ_DEBUG=${HQ_DEBUG:-} \
-    SDP_SWIFT_QUIC_QLOG="$D/qlog-hy2-$label.jsonl" \
+    FLAME_SWIFT_QUIC_QLOG="$D/qlog-hy2-$label.jsonl" \
     HY_KIND=hy2 HY_SERVER=127.0.0.1 HY_PORT="$probe_port" \
     HY_AUTH=hy2-selftest HY_SNI=localhost HY_INSECURE=1 \
     HY_OBFS="$obfs" HY_OBFS_PASSWORD="$obfs_password" \

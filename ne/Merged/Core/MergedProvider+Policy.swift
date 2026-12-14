@@ -55,7 +55,11 @@ extension MergedProvider {
             }
             lock.unlock()
 
-            guard let from = prev, SharedStore.policySwitchNotificationsEnabled else { return }
+            guard let from = prev else { return }
+            EventLog.record(category: "policy", severity: "notify",
+                            title: "策略组「\(group.name)」切换",
+                            detail: "\(from) → \(member)（\(reason)）")
+            guard SharedStore.policySwitchNotificationsEnabled else { return }
             let event = PolicySwitchEvent(
                 id: UUID().uuidString,
                 group: group.name,
@@ -156,9 +160,11 @@ extension MergedProvider {
         // stream 承载；四层隧道节点同样按策略名经 stream 拨号（链解析走
         // engines: [] 时靠这张表命中，与完整列表的 byName 小写口径对齐）。
         let streamNameByLower: [String: String] = Dictionary(
-            uniqueKeysWithValues: profile.proxies.filter {
+            profile.proxies.filter {
                 isStreamProxy($0) || isL4TunnelProxy($0)
-            }.map { ($0.name.lowercased(), $0.name) })
+            }.map { ($0.name.lowercased(), $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let lbLock = NSLock()
         var lbCursor = 0
         var smartRRCursor: [String: Int] = [:]
@@ -305,7 +311,7 @@ extension MergedProvider {
             if let picked = normalizedSelections[key],
                !picked.isEmpty {
                 if let out = resolveMember(picked, &path, ctx) {
-                    Diag.log(.notify, "rule", "组「\(group.name)」强制 →「\(picked)」")
+                    Diag.log(.verbose, "rule", "组「\(group.name)」强制 →「\(picked)」")
                     return out
                 }
                 Diag.log(.warning, "rule", "组「\(group.name)」强制成员「\(picked)」无法解析")
@@ -317,7 +323,7 @@ extension MergedProvider {
             let maxFail = group.maxFailedTimes > 0 ? group.maxFailedTimes : 2
             switch group.type.lowercased() {
             case "persistent":
-                let persistedKey = "sdp.merged.persistent." + key
+                let persistedKey = "flame.merged.persistent." + key
                 let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
                 var savedCandidate: Outbound?
                 if let saved = defaults?.string(forKey: persistedKey),
@@ -334,7 +340,7 @@ extension MergedProvider {
                     if firstResolvable == nil { firstResolvable = (member, out) }
                     if isConfirmedHealthy(out, maxFailedTimes: maxFail) {
                         defaults?.set(member, forKey: persistedKey)
-                        Diag.log(.notify, "rule", "persistent「\(group.name)」→「\(member)」")
+                        Diag.log(.verbose, "rule", "persistent「\(group.name)」→「\(member)」")
                         return out
                     }
                     if notFailingFirst == nil && isNotFailing(out, maxFailedTimes: maxFail) {
@@ -343,7 +349,7 @@ extension MergedProvider {
                 }
                 if let fallbackPick = notFailingFirst {
                     defaults?.set(fallbackPick.0, forKey: persistedKey)
-                    Diag.log(.notify, "rule", "persistent「\(group.name)」→「\(fallbackPick.0)」")
+                    Diag.log(.verbose, "rule", "persistent「\(group.name)」→「\(fallbackPick.0)」")
                     return fallbackPick.1
                 }
                 if let savedCandidate {
@@ -414,7 +420,7 @@ extension MergedProvider {
                     lbCursor &+= 1
                     lbLock.unlock()
                 }
-                Diag.log(.notify, "rule", "load-balance「\(group.name)」→「\(pick.0)」")
+                Diag.log(.verbose, "rule", "load-balance「\(group.name)」→「\(pick.0)」")
                 return pick.1
 
             case "fallback":
@@ -497,7 +503,7 @@ extension MergedProvider {
                     smartRRCursor[key] = idx &+ 1
                     lbLock.unlock()
                     let chosen = pool[idx]
-                    Diag.log(.notify, "rule", "smart-rr「\(group.name)」[\(protoTag)]→「\(chosen.member)」 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                    Diag.log(.verbose, "rule", "smart-rr「\(group.name)」[\(protoTag)]→「\(chosen.member)」 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
                     autoSwitchTracker.record(
                         group: group,
                         member: chosen.member,
@@ -523,7 +529,7 @@ extension MergedProvider {
                 if sticky?.member != chosen.member {
                     LatencyStore.shared.setSmartSelectedMember(
                         chosen.member, score: chosen.score, for: stickyKey)
-                    Diag.log(.notify, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)]→「\(chosen.member)」"
+                    Diag.log(.verbose, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)]→「\(chosen.member)」"
                              + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
                 }
                 // 低比例探索（5%）：对闲置 >30 分钟的健康候选节点做一次真实探测，不覆盖粘性缓存。
@@ -537,7 +543,7 @@ extension MergedProvider {
                     if let exploreMember = SmartGroupRanking.pickExplorationCandidate(
                         candidates: candidates, excluding: chosen.member, now: now),
                        let explored = ranked.first(where: { $0.member == exploreMember }) {
-                        Diag.log(.notify, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
+                        Diag.log(.verbose, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
                         score = explored.score
                         exploration = true
                         return explored.out
@@ -570,7 +576,7 @@ extension MergedProvider {
                    let match = resolved.first(where: { $0.policy == pickedPolicy }) {
                     let rtt = LatencyStore.shared.latency(for: pickedPolicy)
                     if let rtt {
-                        Diag.log(.notify, "rule", "url-test「\(group.name)」→「\(match.member)」RTT \(Int(rtt * 1000))ms")
+                        Diag.log(.verbose, "rule", "url-test「\(group.name)」→「\(match.member)」RTT \(Int(rtt * 1000))ms")
                     }
                     let reason = rtt.map { "自动测速 · \(Int($0 * 1000))ms" } ?? "自动测速"
                     autoSwitchTracker.record(group: group, member: match.member, reason: reason)
@@ -932,7 +938,7 @@ extension MergedProvider {
     /// `profile.yaml` 里**不含敏感值**（password / privateKey / token 等）：
     /// App 把它们拆到了同目录的 secrets.json（0600）。这里解析后按代理名+
     /// 字段合并回来，之后的引擎构建 / 规则解析拿到的都是完整节点。
-    nonisolated(unsafe) static var profileCache: (mtime: Date, profile: Profile)?
+    nonisolated(unsafe) static var profileCache: (mtime: Date, secretsMtime: Date?, profile: Profile)?
     static let profileCacheLock = NSLock()
 
     /// 收集需要实时按连接上下文解析（绕过 3 秒静态缓存）的策略组名：
@@ -1038,8 +1044,11 @@ extension MergedProvider {
               let mtime = attrs[.modificationDate] as? Date else {
             return Profile()
         }
+        let secretsMtime = SharedStore.secretsURL.flatMap {
+            (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date
+        }
         profileCacheLock.lock()
-        if let hit = profileCache, hit.mtime == mtime {
+        if let hit = profileCache, hit.mtime == mtime, hit.secretsMtime == secretsMtime {
             profileCacheLock.unlock()
             return hit.profile
         }
@@ -1065,7 +1074,7 @@ extension MergedProvider {
                      + (fromProviders.isEmpty ? "" : "，本机追加：\(fromProviders.joined(separator: ","))"))
         }
         profileCacheLock.lock()
-        profileCache = (mtime, p)
+        profileCache = (mtime, secretsMtime, p)
         profileCacheLock.unlock()
         Diag.log(.notify, "merged", "配置解析: 代理 \(raw.proxies.count)→\(p.proxies.count)"
                  + " / 订阅源 \(raw.proxyProviders.count)"
@@ -1292,12 +1301,11 @@ extension MergedProvider {
                     }
                 }
             }
-            for entry in ((cfg["skipProxy"] as? [String]) ?? []) {
-                if entry.contains("/") || entry.isEmpty { continue }
-                if IPPrefix.parseIP(entry) != nil || entry.contains(":") { continue }
-                let host = entry.hasPrefix("*.") ? String(entry.dropFirst(2))
-                    : (entry.hasPrefix(".") ? String(entry.dropFirst()) : entry)
-                if !bypass.contains(host) { bypass.append(host) }
+            for raw in ((cfg["skipProxy"] as? [String]) ?? []) {
+                let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !entry.isEmpty else { continue }
+                let item = entry.hasPrefix(".") ? "*\(entry)" : entry
+                if !bypass.contains(item) { bypass.append(item) }
             }
             proxy.exceptionList = bypass
         } else {
@@ -1348,9 +1356,11 @@ extension MergedProvider {
     /// 网络路径变化（Wi-Fi/有线/多网卡）后重新解析外联目标并重下发排除路由。
     func startPathMonitor() {
         guard pathMonitor == nil else { return }
-        nonisolated(unsafe) let provider = self
         let monitor = NWPathMonitor()
+        nonisolated(unsafe) weak var weakSelf = self
         monitor.pathUpdateHandler = { path in
+            guard let self = weakSelf else { return }
+            guard self.lifecycleLock.withLock({ !self.isStopped }) else { return }
             // 只把**物理接口**算进路径 key。NWPathMonitor 也会看到本 NE
             // 自己创建的 utun；把 utun 算进去会让路径在“网络设置已下发”
             // 后立刻变化，触发 refreshExcludesForPath -> reapplySettings
@@ -1361,17 +1371,20 @@ extension MergedProvider {
             let key = path.status == .satisfied
                 ? "up:" + physical.joined(separator: ",")
                 : "down"
-            guard key != provider.lastPathKey else { return }
-            let first = provider.lastPathKey.isEmpty
-            provider.lastPathKey = key
+            guard key != self.lastPathKey else { return }
+            let first = self.lastPathKey.isEmpty
+            self.lastPathKey = key
             guard !first, path.status == .satisfied else { return }
-            DispatchQueue.main.async { provider.refreshExcludesForPath() }
+            DispatchQueue.main.async {
+                weakSelf?.refreshExcludesForPath()
+            }
         }
-        monitor.start(queue: DispatchQueue(label: "com.alick.sdp.path"))
+        monitor.start(queue: DispatchQueue(label: "com.alick.flame.path"))
         pathMonitor = monitor
     }
 
     func refreshExcludesForPath() {
+        guard lifecycleLock.withLock({ !isStopped }) else { return }
         guard let d = dispatcher, !engines.isEmpty else { return }
         EndpointResolver.invalidateCache()
         let cfg = SharedStore.readConfig() ?? [:]
@@ -1384,15 +1397,15 @@ extension MergedProvider {
         d.setExtraExcludes(excludes)
         resetNetworkState(reason: "path-change", triggerProbe: true)
         Diag.log(.notify, "merged", "网络路径变化，重新解析外联排除")
+        EventLog.record(category: "network", severity: "notify", title: "网络路径变化", detail: "重新解析外联排除")
         reapplySettings()
     }
 
     /// 周期写入由 `diagTimer` 每 15 秒触发一次。state.json 只服务诊断面板，
     /// 概览页的速率/连接数走 live-metrics 内存 IPC，不依赖这里的写盘节奏。
-    /// 周期性能摘要：把 data path 的计数器写进 unified log，便于离线复盘。
-    /// 每 10 秒一行，正常运行时开销可忽略；不包含逐包日志。
+    /// 周期性能摘要：仅在 verbose 级别写入日志（常态指标由 `state.json` 承载，不再每 10s 刷屏日志）。
     func logPerfSummary() {
-        guard Diag.isLogging(.info), let d = dispatcher else { return }
+        guard Diag.isLogging(.verbose), let d = dispatcher else { return }
         let p = PerfMetrics.snapshot()
         let m = d.metrics()
         let e = streamEngine?.metrics() ?? [:]
@@ -1403,7 +1416,7 @@ extension MergedProvider {
             (dict[key] as? NSNumber)?.doubleValue ?? 0
         }
         let merge = doubleValue("writeMergeRatio", m)
-        Diag.log(.info, "perf", "pumpBatches=\(intValue("pumpBatches", p))"
+        Diag.log(.verbose, "perf", "pumpBatches=\(intValue("pumpBatches", p))"
             + " pumpAvgUs=\(String(format: "%.1f", doubleValue("pumpBatchAvgUs", p)))"
             + " processReq=\(intValue("processRequests", p))"
             + " processHit=\(intValue("processCacheHits", p))"
@@ -1474,6 +1487,9 @@ extension MergedProvider {
             "mode": lastRouteMode.rawValue,
             "globalProxy": lastGlobalProxy,
             "perf": PerfMetrics.snapshot(),
+            "openFDs": Diag.openFDCount(),
+            "protocolErrors": ProtocolErrorMetrics.snapshot(),
+            "recentFailures": RequestLog.shared.recentFailuresSnapshot(limit: 40),
         ]
         SharedStore.writeState(payload)
     }
@@ -1512,14 +1528,14 @@ extension MergedProvider {
             }
         }
         if !missingRules.isEmpty {
-            Diag.log(.warning, "merged", "规则引用缺失策略: " + missingRules
-                .map { "\($0.key)×\($0.value)" }
-                .sorted().joined(separator: " "))
+            let summary = missingRules.map { "\($0.key)×\($0.value)" }.sorted().joined(separator: " ")
+            Diag.log(.warning, "merged", "规则引用缺失策略: " + summary)
+            EventLog.record(category: "config", severity: "warning", title: "规则引用缺失策略", detail: summary)
         }
         if !missingGroupMembers.isEmpty {
-            Diag.log(.warning, "merged", "策略组引用缺失节点: " + missingGroupMembers
-                .map { "\($0.key)×\($0.value)" }
-                .sorted().joined(separator: " "))
+            let summary = missingGroupMembers.map { "\($0.key)×\($0.value)" }.sorted().joined(separator: " ")
+            Diag.log(.warning, "merged", "策略组引用缺失节点: " + summary)
+            EventLog.record(category: "config", severity: "warning", title: "策略组引用缺失节点", detail: summary)
         }
     }
 
@@ -1617,7 +1633,7 @@ extension MergedProvider {
 /// 轮询调用 `refresh()` 重试。`.idx` 与 `.meta.json` 只是缓存元数据，变化不改变
 /// 规则表内容，不监听。
 final class RuleSetCacheWatcher: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.alick.sdp.rulesets.watch", qos: .utility)
+    private let queue = DispatchQueue(label: "com.alick.flame.rulesets.watch", qos: .utility)
     private let onChange: () -> Void
     private var stopped = false
     private var dirSource: DispatchSourceFileSystemObject?

@@ -289,7 +289,7 @@ enum MASQUEIPConfiguration {
 @objc(MQCoreConnectionImpl)
 final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
                                  MQCoreConnectionCreating, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.alick.sdp.masque.core")
+    private let queue = DispatchQueue(label: "com.alick.flame.masque.core")
     private let host: String
     private let port: UInt16
     private let sni: String?

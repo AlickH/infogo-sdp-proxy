@@ -97,7 +97,7 @@ static void RTLLog(NSString *format, ...) {
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *override = getenv("SDP_REALITY_LOG");
+        const char *override = getenv("FLAME_REALITY_LOG");
         if (override && *override) {
             path = [NSString stringWithUTF8String:override];
         }
@@ -2026,7 +2026,7 @@ public:
           alpn(std::move(alpnValue)), plainMode(plainModeValue),
           plainSkipVerify(plainSkipVerifyValue),
           plainPassword(std::move(plainPasswordValue)) {
-        queue = dispatch_queue_create("com.alick.sdp.reality", DISPATCH_QUEUE_SERIAL);
+        queue = dispatch_queue_create("com.alick.flame.reality", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &kQueueKeyStorage, this, nullptr);
     }
 

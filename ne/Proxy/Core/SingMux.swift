@@ -210,6 +210,8 @@ struct SingMuxOption {
 /// 一个 receive 在途（读循环串行链式）、只有一个 send 在途（写 pump 串行）。
 /// 流对象把「缓冲数据 + 一个在途 receive」放在自己的锁里，会话只负责投递。
 final class SmuxSession: @unchecked Sendable {
+    /// 可选协议级异常诊断回调（由 NE 主控挂接，独立单测默认 nil 零开销）。
+    nonisolated(unsafe) static var diagnosticSink: (@Sendable (_ stage: String, _ message: String) -> Void)?
     static let protocolVersion: UInt8 = 1
     static let headerSize = 8
     /// 与 smux 默认 `MaxFrameSize`（32768）一致；v1 的 length 是 u16。
@@ -583,6 +585,8 @@ final class SmuxSession: @unchecked Sendable {
         }
         closed = true
         closeError = error
+        let diagLabel = label
+        let diagText = errorText(error)
         let victims = streams
         streams.removeAll()
         let writers = pendingWriteHead < pendingWrites.count
@@ -596,6 +600,7 @@ final class SmuxSession: @unchecked Sendable {
         writing = false
         lock.unlock()
 
+        Self.diagnosticSink?("mux_close", "\(diagLabel): \(diagText)")
         keepAlive?.cancel()
         keepAlive = nil
         transport.cancel()

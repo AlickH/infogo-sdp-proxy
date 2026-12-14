@@ -634,10 +634,10 @@ final class RestlsRecordLayer {
 // MARK: - 调试日志
 //
 // 协议层排障靠日志：Restls 的握手/记录层状态机出错时，只看「回显超时」没法
-// 定位是认证、脚本挂起还是命令响应错。SDP_RESTLS_LOG=/path 打开；NE/生产不设。
+// 定位是认证、脚本挂起还是命令响应错。FLAME_RESTLS_LOG=/path 打开；NE/生产不设。
 enum RestlsLog {
     static let handle: FileHandle? = {
-        guard let path = ProcessInfo.processInfo.environment["SDP_RESTLS_LOG"],
+        guard let path = ProcessInfo.processInfo.environment["FLAME_RESTLS_LOG"],
               !path.isEmpty else { return nil }
         FileManager.default.createFile(atPath: path, contents: nil)
         return FileHandle(forWritingAtPath: path)
@@ -660,7 +660,7 @@ enum RestlsLog {
 /// 握手完成后这条流上是 Restls 记录层（不再是 TLS）。
 final class RestlsStream: ProxyStream, @unchecked Sendable {
     private let tls: RealityTLSStream
-    private let workQueue = DispatchQueue(label: "com.alick.sdp.restls.work")
+    private let workQueue = DispatchQueue(label: "com.alick.flame.restls.work")
     private let callbackQueue: DispatchQueue
     private let lock = NSLock()
 

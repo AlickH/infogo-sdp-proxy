@@ -374,7 +374,7 @@ for i in $(seq 1 "$TRIALS"); do
     else
         run_ok=0
         env OBFS_HOST="$SNI" RESTLS_PASSWORD="$RESTLS_PASSWORD" \
-            SDP_RESTLS_LOG="$restlsLog" \
+            FLAME_RESTLS_LOG="$restlsLog" \
             PROTO=snell MODE=restls SNELL_SERVER=127.0.0.1 \
             SNELL_PORT="$CLIENT_PORT" SNELL_PSK="$SNELL_PSK" SNELL_VERSION=4 \
             SIZES="$SIZE" "$BIN" > "$log" 2>&1 && run_ok=1

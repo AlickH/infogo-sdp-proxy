@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把源文件登记进 SDP.xcodeproj/project.pbxproj（手工登记流程的辅助脚本）。
+"""把源文件登记进 Flame.xcodeproj/project.pbxproj（手工登记流程的辅助脚本）。
 
 pbxproj 是 gitignore 的生成物、由人手工维护，而 project.yml 是唯一可重建的
 描述。这个脚本按固定规则补四类条目：
@@ -225,7 +225,7 @@ def register(project_path, rel_paths, target, dry_run):
 def main():
     parser = argparse.ArgumentParser(description="登记源文件进 pbxproj")
     parser.add_argument("files", nargs="*", help="相对仓库根的源文件路径")
-    parser.add_argument("--project", default="SDP.xcodeproj/project.pbxproj")
+    parser.add_argument("--project", default="Flame.xcodeproj/project.pbxproj")
     parser.add_argument("--target", default="SDPNE")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--uuid", action="append", default=[],

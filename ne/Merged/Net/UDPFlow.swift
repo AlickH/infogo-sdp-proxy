@@ -449,11 +449,11 @@ final class UDPFlow: @unchecked Sendable {
     private var lastRealIPPeer: PeerRegistration?
 
     private static let pushQueues: [DispatchQueue] = (0..<4).map {
-        DispatchQueue(label: "sdp.udp.push.\($0)", qos: .utility)
+        DispatchQueue(label: "com.alick.flame.udp.push.\($0)", qos: .utility)
     }
     private static let blockingReceiveQueue: OperationQueue = {
         let q = OperationQueue()
-        q.name = "sdp.udp.blocking-recv"
+        q.name = "com.alick.flame.udp.blocking-recv"
         q.qualityOfService = .utility
         q.maxConcurrentOperationCount = 32
         return q
@@ -512,6 +512,12 @@ final class UDPFlow: @unchecked Sendable {
     }
 
     func start() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
         if onFirstReplyTimeout != nil {
             let timer = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -788,6 +794,14 @@ final class PendingUDPFlow {
             dropped += 1
         }
         return dropped
+    }
+
+    func drainQueued() -> [QueuedPacket] {
+        guard !queued.isEmpty else { return [] }
+        let out = queued
+        queued.removeAll(keepingCapacity: true)
+        queuedBytes = 0
+        return out
     }
 }
 

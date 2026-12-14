@@ -843,7 +843,7 @@ final class MITMRuntime: @unchecked Sendable {
 /// account 用证书文件路径：同一份 CA 目录对应同一把钥匙；自检用临时目录
 /// 时也不会碰到用户真实的 CA。
 enum MITMRuntimeCAKeychain {
-    static let service = "com.alick.sdp.mitm.ca"
+    static let service = "com.alick.flame.mitm.ca"
 
     static func account(forCertificate certURL: URL) -> String {
         certURL.standardizedFileURL.path

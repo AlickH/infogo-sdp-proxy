@@ -3,6 +3,127 @@ import Darwin
 import CryptoKit
 import FlameShared
 
+enum HelperLog {
+    enum Level: String, Sendable {
+        case verbose = "V"
+        case info = "I"
+        case notice = "N"
+        case warning = "W"
+        case error = "E"
+    }
+
+    static let logPath = "/tmp/flame-helper.log"
+    static let backupPath = "/tmp/flame-helper.log.1"
+    private static let maxFileBytes: off_t = 1 * 1024 * 1024
+    private static let queue = DispatchQueue(label: "com.alick.flame.helper.log", qos: .utility)
+    private static let pid = getpid()
+
+    static func log(_ level: Level, _ tag: String, _ message: String) {
+        let ts = formatTimestampUTC()
+        let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMsg = message
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        let line = "\(ts) [\(level.rawValue)] [pid=\(pid)] [\(cleanTag)] \(cleanMsg)\n"
+        queue.async {
+            writeLineLocked(line)
+        }
+    }
+
+    static func flush() {
+        queue.sync {}
+    }
+
+    static func readCombinedLogs(maxBytes: Int = 512 * 1024) -> Data {
+        guard maxBytes > 0 else { return Data() }
+        return queue.sync {
+            let current = readTailLocked(path: logPath, maxBytes: maxBytes)
+            let remaining = maxBytes - current.count
+            guard remaining > 0 else { return current }
+            let backup = readTailLocked(path: backupPath, maxBytes: remaining)
+            if backup.isEmpty { return current }
+            var combined = Data(capacity: backup.count + current.count)
+            combined.append(backup)
+            combined.append(current)
+            return combined
+        }
+    }
+
+    private static func formatTimestampUTC() -> String {
+        var tv = timeval()
+        gettimeofday(&tv, nil)
+        var t = tv.tv_sec
+        var cal = tm()
+        gmtime_r(&t, &cal)
+        let ms = Int(tv.tv_usec / 1000)
+        return String(
+            format: "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+            cal.tm_year + 1900, cal.tm_mon + 1, cal.tm_mday,
+            cal.tm_hour, cal.tm_min, cal.tm_sec, ms
+        )
+    }
+
+    private static func writeLineLocked(_ line: String) {
+        fputs(line, stderr)
+        var st = stat()
+        if stat(logPath, &st) == 0 && st.st_size >= maxFileBytes {
+            _ = Darwin.rename(logPath, backupPath)
+        }
+        let fd = open(logPath, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        _ = fchmod(fd, 0o644)
+        let bytes = Array(line.utf8)
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let w = write(fd, base.advanced(by: written), raw.count - written)
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if w == 0 { break }
+                written += w
+            }
+        }
+    }
+
+    private static func readTailLocked(path: String, maxBytes: Int) -> Data {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return Data() }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_size > 0 else { return Data() }
+        let fileSize = st.st_size
+        let truncated = fileSize > Int64(maxBytes)
+        let toRead = truncated ? maxBytes : Int(fileSize)
+        if truncated {
+            lseek(fd, fileSize - Int64(toRead), SEEK_SET)
+        }
+        var buf = [UInt8](repeating: 0, count: toRead)
+        var total = 0
+        while total < toRead {
+            let r = buf.withUnsafeMutableBytes { raw in
+                read(fd, raw.baseAddress!.advanced(by: total), toRead - total)
+            }
+            if r < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if r == 0 { break }
+            total += r
+        }
+        guard total > 0 else { return Data() }
+        var slice = buf[0..<total]
+        if truncated, let nl = slice.firstIndex(of: 0x0A) {
+            slice = slice[slice.index(after: nl)...]
+        }
+        return Data(slice)
+    }
+}
+
 final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let attribution = ProcessAttributionService()
     private let gateway = GatewayController()
@@ -28,11 +149,17 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
 
     func start() {
         signal(SIGPIPE, SIG_IGN)
+        HelperLog.log(.notice, "helper", "starting FlameHelper version=\(FlameHelperConstants.helperBuildVersion) pid=\(getpid())")
         attribution.start()
         discovery.start()
 
         gateway.onNetworkChanged = { [weak self] activeNet in
             guard let self else { return }
+            if let activeNet {
+                HelperLog.log(.info, "gateway", "network changed iface=\(activeNet.interfaceName) ip=\(activeNet.lanIP) cidr=\(activeNet.subnetCIDR)")
+            } else {
+                HelperLog.log(.info, "gateway", "network cleared")
+            }
             self.syncDNSWithGateway(activeNet: activeNet)
             self.dhcp.refreshForNetworkChange(gatewayNet: activeNet)
         }
@@ -41,6 +168,11 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             guard let self else { return }
             let iface = self.gateway.currentActiveNetwork()?.interfaceName
             let upstreams = GatewayController.readPhysicalUpstreamDNS(forInterface: iface)
+            HelperLog.log(
+                wdState.shouldDegrade ? .warning : .notice,
+                "watchdog",
+                "degraded=\(wdState.shouldDegrade) neHealthy=\(wdState.neHealthy) sleeping=\(wdState.systemSleeping) upstreams=\(upstreams.joined(separator: ","))"
+            )
             self.lanDNS.setDegraded(wdState.shouldDegrade, directUpstreams: upstreams)
             self.dhcp.setPaused(wdState.shouldDegrade)
             self.socksProxy.setDegraded(wdState.shouldDegrade)
@@ -63,17 +195,23 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             },
             dhcpLeasesJSON: { [weak self] in
                 self?.buildDHCPLeasesJSON() ?? Data("{}".utf8)
+            },
+            logsData: {
+                HelperLog.readCombinedLogs()
             }
         ))
         guard http.start() else {
-            fputs("FlameHelper: failed to start HTTP server on 127.0.0.1:\(FlameHelperConstants.httpPort)\n", stderr)
+            HelperLog.log(.error, "helper", "failed to start HTTP server on 127.0.0.1:\(FlameHelperConstants.httpPort)")
+            HelperLog.flush()
             exit(1)
         }
         self.httpServer = http
+        HelperLog.log(.info, "http", "listening on 127.0.0.1:\(FlameHelperConstants.httpPort)")
 
         let xpc = XPCServer(handler: self)
         xpc.start()
         self.xpcServer = xpc
+        HelperLog.log(.info, "xpc", "mach service started: \(FlameHelperConstants.machServiceName)")
 
         restorePersistedServicesAsync()
     }
@@ -104,6 +242,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         }
         hasShutDown = true
         shutdownLock.unlock()
+        HelperLog.log(.notice, "helper", "shutting down FlameHelper")
         // 严格按顺序清理：先停入口（XPC/HTTP）→ 停看门狗 → 同步落盘并停 DHCP → 停 :53 DNS → 清空 pf Anchor + 释放 pfctl token → 恢复 sysctl 原始值 → 停归属扫描
         xpcServer?.stop()
         httpServer?.stop()
@@ -115,6 +254,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         _ = gateway.stop()
         discovery.stop()
         attribution.stop()
+        HelperLog.flush()
     }
 
     private func syncDNSWithGateway(activeNet: GatewayController.ActiveNetwork?) {
@@ -202,15 +342,18 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             if let gwCfg = saved.gateway, gwCfg.enabled {
                 let (ok, err) = self.gateway.applyConfig(gwCfg)
                 if ok {
+                    HelperLog.log(.info, "gateway", "restored persisted gateway config iface=\(gwCfg.interfaceName)")
                     self.syncDNSWithGateway(activeNet: self.gateway.currentActiveNetwork())
                 } else {
-                    fputs("FlameHelper: restore gateway failed: \(err ?? "unknown")\n", stderr)
+                    HelperLog.log(.error, "helper", "restore gateway failed: \(err ?? "unknown")")
                 }
             }
             if let dhcpCfg = saved.dhcp, dhcpCfg.enabled, self.gateway.isGatewayActive {
                 let (ok, err) = self.dhcp.applyConfig(dhcpCfg, gatewayNet: self.gateway.currentActiveNetwork())
-                if !ok {
-                    fputs("FlameHelper: restore DHCP failed: \(err ?? "unknown")\n", stderr)
+                if ok {
+                    HelperLog.log(.info, "dhcp", "restored persisted DHCP config mode=\(dhcpCfg.mode.rawValue)")
+                } else {
+                    HelperLog.log(.error, "helper", "restore DHCP failed: \(err ?? "unknown")")
                 }
             }
         }

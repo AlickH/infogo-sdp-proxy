@@ -412,7 +412,7 @@ extension PacketDispatcher {
                 continue
             }
             guard let hdr = IPPrefix.parseHeader(packet) else { continue }
-            if hdr.proto == 1 && !self.lock.withLock({ self.icmpForwardingEnabled }) {
+            if hdr.proto == 1 && !icmpForwarding {
                 continue
             }
             let dst = hdr.dst
@@ -555,6 +555,31 @@ extension PacketDispatcher {
 
             guard let outbound = resolvedOutbound else { continue }
 
+            // QUIC 阻断：命中 MITM 自动屏蔽名单的域名在此层拦截（含 DIRECT），
+            // 迫使客户端回退 HTTP/2 或 HTTP/1.1 以被 MITM 解密；
+            // 常规代理域的 QUIC 交由 StreamProxyEngine 按 blockQUICMode 与节点 UDP 能力决定。
+            // 必须在 L3 隧道假 IP 改写与 noteFakeNAT 之前执行：保留假 IP 构造 ICMP，
+            // 避免向客户端回出真实 IP 且不写入无用的 NAT 映射。
+            if hdr.proto == 17, let dp = hdr.dstPort,
+               let host = domain, let quicBlock, quicBlock(host, dp) {
+                if let ruleSource = matchedRuleSource {
+                    self.noteRuleConnection(
+                        header: hdr,
+                        dst: dst,
+                        rule: ruleSource)
+                }
+                if let reply = RejectResponder.response(for: packet) {
+                    self.writeToFlow(reply)
+                }
+                Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
+                RequestLog.shared.noteBlocked(
+                    host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
+                    localAddress: hdr.srcPort.map { "\(IPPrefix.string(hdr.src)):\($0)" },
+                    remoteAddress: IPPrefix.string(dst),
+                    country: TunnelRequestLog.countryCode(for: realIPString))
+                continue
+            }
+
             // 假 IP 的还原只属于三层隧道：它们要拿真实目的地址去选路。
             // 流式/DIRECT 出口**故意保留假 IP**，让 hev 的 SOCKS 交接能
             // 按假地址 1:1 反查域名和真实 IP；回程由 hev 直接以假 IP
@@ -583,9 +608,11 @@ extension PacketDispatcher {
                 }
                 outgoing = restored
                 if let u = targetRealU32 { outgoingDst = u }
+                let nowNs = currentBatchNowNs()
                 // 记住「真实IP → 假IP」，回程把源地址改回去。
-                guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: dst) else {
-                    // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
+                guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: dst,
+                                       firstRealU32: targetRealU32, nowNs: nowNs) else {
+                    // 表满且无法腾出空间：拒绝新连接，不破坏已有连接的回程映射。
                     continue
                 }
                 // 同一真实 IP 可能被多个域名共享，单靠 realIP→fakeIP
@@ -599,7 +626,7 @@ extension PacketDispatcher {
                         serverPort: dp,
                         proto: hdr.proto
                     )
-                    self.noteFakeFlow(fk, fakeIP: dst, nowNs: currentBatchNowNs())
+                    self.noteFakeFlow(fk, fakeIP: dst, nowNs: nowNs)
                 }
             }
 
@@ -610,23 +637,6 @@ extension PacketDispatcher {
                     header: hdr,
                     dst: outgoingDst,
                     rule: ruleSource)
-            }
-
-            // QUIC 阻断：命中 MITM 自动屏蔽名单的域名在此层拦截（含 DIRECT），
-            // 迫使客户端回退 HTTP/2 或 HTTP/1.1 以被 MITM 解密；
-            // 常规代理域的 QUIC 交由 StreamProxyEngine 按 blockQUICMode 与节点 UDP 能力决定。
-            if hdr.proto == 17, let dp = hdr.dstPort,
-               let host = domain, let quicBlock, quicBlock(host, dp) {
-                if let reply = RejectResponder.response(for: outgoing) {
-                    self.writeToFlow(reply)
-                }
-                Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
-                RequestLog.shared.noteBlocked(
-                    host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
-                    localAddress: hdr.srcPort.map { "\(IPPrefix.string(hdr.src)):\($0)" },
-                    remoteAddress: IPPrefix.string(dst),
-                    country: TunnelRequestLog.countryCode(for: realIPString))
-                continue
             }
 
             // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
@@ -867,27 +877,69 @@ extension PacketDispatcher {
     static let fakeNATLimit = 8192
     static let flowKernelSourceLimit = 8192
 
-    func noteFakeNAT(realIPs: [String], fakeIP: UInt32) -> Bool {
+    func noteFakeNAT(realIPs: [String], fakeIP: UInt32,
+                     firstRealU32: UInt32? = nil,
+                     nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
         guard !realIPs.isEmpty else { return true }
+        if realIPs.count == 1 {
+            guard let real = firstRealU32 ?? IPPrefix.parseIP(realIPs[0]) else { return true }
+            fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+            if var existing = fakeNAT[real] {
+                if nowNs &- existing.lastSeenNs >= 1_000_000_000 {
+                    existing.lastSeenNs = nowNs
+                    fakeNAT[real] = existing
+                }
+                return true
+            }
+            if fakeNAT.count >= Self.fakeNATLimit {
+                evictFakeNATLocked(nowNs: nowNs)
+            }
+            fakeNAT[real] = (fakeIP, nowNs)
+            return true
+        }
         var parsed: [UInt32] = []
         parsed.reserveCapacity(realIPs.count)
-        for s in realIPs { if let u = IPPrefix.parseIP(s) { parsed.append(u) } }
+        for (idx, s) in realIPs.enumerated() {
+            if idx == 0, let firstRealU32 {
+                parsed.append(firstRealU32)
+            } else if let u = IPPrefix.parseIP(s) {
+                parsed.append(u)
+            }
+        }
         guard !parsed.isEmpty else { return true }
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        let additions = parsed.filter { fakeNAT[$0] == nil }.count
-        guard fakeNAT.count + additions <= Self.fakeNATLimit else {
-            if !warnedFakeNATFull {
-                warnedFakeNATFull = true
-                Diag.log("fake", "回程 NAT 表已满，拒绝新连接（保留已有映射）")
-            }
-            return false
+        var additions = 0
+        for u in parsed where fakeNAT[u] == nil { additions += 1 }
+        if additions > 0, fakeNAT.count + additions > Self.fakeNATLimit {
+            evictFakeNATLocked(nowNs: nowNs)
         }
         for real in parsed {
             // 同一个真实 IP 被多个域名共享时保留**先建立**的映射：
             // 覆盖会让已有连接的回程源地址被改成另一个假 IP，直接 RST。
-            if fakeNAT[real] == nil { fakeNAT[real] = fakeIP }
+            if var existing = fakeNAT[real] {
+                if nowNs &- existing.lastSeenNs >= 1_000_000_000 {
+                    existing.lastSeenNs = nowNs
+                    fakeNAT[real] = existing
+                }
+            } else if fakeNAT.count < Self.fakeNATLimit {
+                fakeNAT[real] = (fakeIP, nowNs)
+            }
         }
         return true
+    }
+
+    private func evictFakeNATLocked(nowNs: UInt64) {
+        fakeNAT = fakeNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
+        if fakeNAT.count >= Self.fakeNATLimit {
+            let keep = fakeNAT
+                .sorted { $0.value.lastSeenNs > $1.value.lastSeenNs }
+                .prefix(Self.fakeNATLimit / 2)
+            fakeNAT = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            if !warnedFakeNATFull {
+                warnedFakeNATFull = true
+                Diag.log("fake", "回程 NAT 表超限，已淘汰最旧的一半映射")
+            }
+        }
     }
 
     /// 连接五元组归一化：客户端 IP/端口 + 服务器 IP/端口 + 协议（零 String 分配）。
@@ -908,7 +960,26 @@ extension PacketDispatcher {
 
     func noteFakeFlow(_ key: FakeFlowKey, fakeIP: UInt32, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        if fakeFlowNAT[key] == nil, fakeFlowNAT.count >= Self.fakeNATLimit { return }
+        if var existing = fakeFlowNAT[key] {
+            if existing.fakeIP == fakeIP {
+                if nowNs &- existing.lastSeenNs >= 1_000_000_000 {
+                    existing.lastSeenNs = nowNs
+                    fakeFlowNAT[key] = existing
+                }
+                return
+            }
+            fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeenNs: nowNs)
+            return
+        }
+        if fakeFlowNAT.count >= Self.fakeNATLimit {
+            fakeFlowNAT = fakeFlowNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
+            if fakeFlowNAT.count >= Self.fakeNATLimit {
+                let keep = fakeFlowNAT
+                    .sorted { $0.value.lastSeenNs > $1.value.lastSeenNs }
+                    .prefix(Self.fakeNATLimit / 2)
+                fakeFlowNAT = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            }
+        }
         fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeenNs: nowNs)
     }
 
@@ -918,18 +989,31 @@ extension PacketDispatcher {
         if fakeNAT.isEmpty && fakeFlowNAT.isEmpty { return nil }
         if !fakeFlowNAT.isEmpty, let key = fakeFlowKey(packet, outbound: true),
            var entry = fakeFlowNAT[key] {
-            entry.lastSeenNs = nowNs
-            fakeFlowNAT[key] = entry
+            if nowNs &- entry.lastSeenNs >= 1_000_000_000 {
+                entry.lastSeenNs = nowNs
+                fakeFlowNAT[key] = entry
+            }
             return entry.fakeIP
         }
-        return fakeNAT[src]
+        guard var natEntry = fakeNAT[src] else { return nil }
+        if nowNs &- natEntry.lastSeenNs >= 1_000_000_000 {
+            natEntry.lastSeenNs = nowNs
+            fakeNAT[src] = natEntry
+        }
+        return natEntry.fakeIP
     }
 
-    /// 清理 10 分钟没有回程的 flow 映射。活跃连接每个回程包都会刷新
-    /// lastSeenNs，不会被误删；fakeNAT 的 realIP 表仍按原规则保留。
+    /// 清理 10 分钟没有回程的 NAT 与 flow 映射。活跃连接每包按 1s 粒度刷新
+    /// lastSeenNs，不会被误删。
     func sweepFakeFlows() {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         fakeNATLock.lock()
+        if !fakeNAT.isEmpty {
+            let before = fakeNAT.count
+            fakeNAT = fakeNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
+            let removed = before - fakeNAT.count
+            if removed > 0 { Diag.log("fake", "realIP NAT 回收 \(removed) 条，剩 \(fakeNAT.count)") }
+        }
         if !fakeFlowNAT.isEmpty {
             let before = fakeFlowNAT.count
             fakeFlowNAT = fakeFlowNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }

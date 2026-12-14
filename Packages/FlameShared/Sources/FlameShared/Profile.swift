@@ -709,6 +709,146 @@ public struct Profile: Equatable, Sendable {
         }?.name
     }
 
+    /// 配置里一处按名字引用某个出口（代理或代理组）的位置。
+    public struct OutboundReference: Equatable, Sendable {
+        /// 引用的位置描述（界面直接展示）。
+        public let location: String
+        /// 该引用是否阻止删除：规则策略与前置链（underlying/dialer）是按名
+        /// 解析的标量引用，指向不存在的名字会让配置失效；组成员、包含其他
+        /// 组、订阅追加是列表成员，删除时可以自动摘除，不阻止。
+        public let blocksDeletion: Bool
+
+        public init(location: String, blocksDeletion: Bool) {
+            self.location = location
+            self.blocksDeletion = blocksDeletion
+        }
+    }
+
+    private func nameMatches(_ value: String, _ name: String) -> Bool {
+        value.trimmingCharacters(in: .whitespaces)
+            .caseInsensitiveCompare(name) == .orderedSame
+    }
+
+    /// 配置中所有按名字引用 `name` 的位置（自身引用不计：删掉实体时一并消失）。
+    public func references(to name: String) -> [OutboundReference] {
+        var out: [OutboundReference] = []
+        for line in rules where ProfileRule.policy(in: line).map({ nameMatches($0, name) }) == true {
+            out.append(OutboundReference(
+                location: "规则：\(line)", blocksDeletion: !ProfileRule.isDisabledLine(line)))
+        }
+        for subName in subRules.keys.sorted() {
+            for line in subRules[subName] ?? []
+            where ProfileRule.policy(in: line).map({ nameMatches($0, name) }) == true {
+                out.append(OutboundReference(
+                    location: "子规则「\(subName)」：\(line)",
+                    blocksDeletion: !ProfileRule.isDisabledLine(line)))
+            }
+        }
+        for group in proxyGroups where !nameMatches(group.name, name) {
+            if group.proxies.contains(where: { nameMatches($0, name) }) {
+                out.append(OutboundReference(
+                    location: "代理组「\(group.name)」的成员", blocksDeletion: false))
+            }
+            if group.includeOtherGroups.contains(where: { nameMatches($0, name) }) {
+                out.append(OutboundReference(
+                    location: "代理组「\(group.name)」包含的其他代理组", blocksDeletion: false))
+            }
+            if nameMatches(group.underlyingProxy, name) {
+                out.append(OutboundReference(
+                    location: "代理组「\(group.name)」的前置代理", blocksDeletion: true))
+            }
+            if nameMatches(group.dialerProxy, name) {
+                out.append(OutboundReference(
+                    location: "代理组「\(group.name)」的拨号前置", blocksDeletion: true))
+            }
+        }
+        for proxy in proxies where !nameMatches(proxy.name, name) {
+            if let v = proxy.fields["underlying-proxy"], nameMatches(v, name) {
+                out.append(OutboundReference(
+                    location: "代理「\(proxy.name)」的前置代理", blocksDeletion: true))
+            }
+            if let v = proxy.fields["dialer-proxy"], nameMatches(v, name) {
+                out.append(OutboundReference(
+                    location: "代理「\(proxy.name)」的拨号前置", blocksDeletion: true))
+            }
+        }
+        for key in proxyProviders.keys.sorted() {
+            guard let provider = proxyProviders[key] else { continue }
+            if provider.append.contains(where: { nameMatches($0, name) }) {
+                out.append(OutboundReference(
+                    location: "订阅源「\(key)」追加的节点", blocksDeletion: false))
+            }
+            if nameMatches(provider.overrideDialerProxy, name) {
+                out.append(OutboundReference(
+                    location: "订阅源「\(key)」的拨号前置", blocksDeletion: true))
+            }
+        }
+        return out
+    }
+
+    /// 把所有按名字引用 `oldName` 的位置改成 `newName`：规则策略、组成员、
+    /// 包含其他代理组、前置链（underlying/dialer）与订阅追加/拨号前置。
+    public mutating func renameOutboundReference(from oldName: String, to newName: String) {
+        guard !nameMatches(oldName, newName) || oldName != newName else { return }
+        for i in proxies.indices {
+            for key in ["underlying-proxy", "dialer-proxy"] {
+                if let v = proxies[i].fields[key], nameMatches(v, oldName) {
+                    proxies[i].fields[key] = newName
+                }
+            }
+        }
+        for i in proxyGroups.indices {
+            proxyGroups[i].proxies = proxyGroups[i].proxies.map {
+                nameMatches($0, oldName) ? newName : $0
+            }
+            proxyGroups[i].includeOtherGroups = proxyGroups[i].includeOtherGroups.map {
+                nameMatches($0, oldName) ? newName : $0
+            }
+            if nameMatches(proxyGroups[i].underlyingProxy, oldName) {
+                proxyGroups[i].underlyingProxy = newName
+            }
+            if nameMatches(proxyGroups[i].dialerProxy, oldName) {
+                proxyGroups[i].dialerProxy = newName
+            }
+        }
+        for key in Array(proxyProviders.keys) {
+            guard var provider = proxyProviders[key] else { continue }
+            provider.append = provider.append.map {
+                nameMatches($0, oldName) ? newName : $0
+            }
+            if nameMatches(provider.overrideDialerProxy, oldName) {
+                provider.overrideDialerProxy = newName
+            }
+            proxyProviders[key] = provider
+        }
+        rules = rules.map { ProfileRule.rewritingPolicy(in: $0, from: oldName, to: newName) }
+        for key in Array(subRules.keys) {
+            subRules[key] = (subRules[key] ?? []).map {
+                ProfileRule.rewritingPolicy(in: $0, from: oldName, to: newName)
+            }
+        }
+    }
+
+    /// 删除出口时摘除列表式成员引用（组成员、包含其他代理组、订阅追加）；
+    /// 按名解析的标量引用（规则策略、前置链）不在此处理，由删除方先行阻止。
+    public mutating func removeOutboundMembership(of name: String) {
+        for i in proxyGroups.indices {
+            proxyGroups[i].proxies.removeAll {
+                $0.trimmingCharacters(in: .whitespaces)
+                    .caseInsensitiveCompare(name) == .orderedSame
+            }
+            proxyGroups[i].includeOtherGroups.removeAll {
+                $0.trimmingCharacters(in: .whitespaces)
+                    .caseInsensitiveCompare(name) == .orderedSame
+            }
+        }
+        for key in Array(proxyProviders.keys) {
+            guard var provider = proxyProviders[key] else { continue }
+            provider.append.removeAll { nameMatches($0, name) }
+            proxyProviders[key] = provider
+        }
+    }
+
     /// 全局模式「自动」时用的出口：优先 GLOBAL / PROXY 组，否则第一个
     /// 策略组，再否则第一个节点。
     public var defaultGlobalProxyTarget: String? {
@@ -2064,6 +2204,38 @@ public struct ProfileRule: Equatable, Sendable {
         let noResolve = parts.count >= 3 && parts[2].lowercased() == "no-resolve"
         return ProfileRule(kind: kind, value: parts[1], policy: "",
                            noResolve: noResolve)
+    }
+
+    /// 一条规则行指向的策略名（已禁用规则同样返回，调用方按需区分）。
+    public static func policy(in line: String) -> String? {
+        parse(activeRuleLine(line))?.policy
+    }
+
+    /// 把规则行的策略字段从旧名改成新名，其余原文（类型别名、`no-resolve`
+    /// 等尾部标志、行尾注释、禁用前缀）保持不变；策略不是旧名时原样返回。
+    public static func rewritingPolicy(in line: String, from oldName: String, to newName: String) -> String {
+        guard let parsed = parse(activeRuleLine(line)),
+              parsed.policy.caseInsensitiveCompare(oldName) == .orderedSame else { return line }
+        let (body, comment) = splitInlineComment(activeRuleLine(line))
+        var parts = splitFields(body)
+        let head = parts.first?.uppercased() ?? ""
+        let policyIndex: Int
+        if head == "MATCH" || head == "FINAL" {
+            policyIndex = 1
+        } else if head == "AND" || head == "OR" || head == "NOT" {
+            policyIndex = 2
+        } else {
+            var idx = parts.count - 1
+            let flags: Set<String> = ["no-resolve", "src"]
+            while idx >= 2, flags.contains(parts[idx].lowercased()) { idx -= 1 }
+            policyIndex = idx
+        }
+        guard policyIndex < parts.count,
+              parts[policyIndex].caseInsensitiveCompare(oldName) == .orderedSame else { return line }
+        parts[policyIndex] = newName
+        var rebuilt = parts.joined(separator: ",")
+        if !comment.isEmpty { rebuilt += " // \(comment)" }
+        return isDisabledLine(line) ? setDisabled(true, on: rebuilt) : rebuilt
     }
 
     /// REMATCH-NAME 的 VALUE 拆成名字列表：`alpha/beta` → ["alpha", "beta"]。

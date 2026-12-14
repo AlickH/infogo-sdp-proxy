@@ -32,6 +32,7 @@ final class NWConnectionFD: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     private let pumpQueue = DispatchQueue(label: "mitm.nwfd.pump", qos: .userInitiated)
+    private let connWriteQueue = DispatchQueue(label: "mitm.nwfd.connwrite", qos: .userInitiated)
     /// 复用背压信号量，避免每个 64 KiB 块重新分配 DispatchSemaphore。
     private let sendSemaphore = DispatchSemaphore(value: 0)
 
@@ -41,14 +42,24 @@ final class NWConnectionFD: @unchecked Sendable {
             NSLog("MITM: socketpair 创建失败：%@", String(cString: strerror(errno)))
             return nil
         }
+        var sockBuf: Int32 = 256 * 1024
+        for sfd in fds {
+            _ = setsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &sockBuf, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &sockBuf, socklen_t(MemoryLayout<Int32>.size))
+        }
         self.fd = fds[0]
         self.peerFD = fds[1]
         self.conn = conn
-        // 必须在启动 NWConnection 读循环之前先写入 earlyData，避免并发写 peerFD 导致字节乱序。
-        if !earlyData.isEmpty {
-            writeAll(earlyData)
+        // 异步先写 earlyData 再启动 NWConnection 读循环：既保序又避免 earlyData > 内核缓冲时在 init 里同步死锁。
+        connWriteQueue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            if !earlyData.isEmpty {
+                self.writeAll(earlyData)
+            }
+            if !self.isClosed {
+                self.startReadingConn()
+            }
         }
-        startReadingConn()
         pumpQueue.async { [weak self] in self?.pumpFDToConn() }
     }
 
@@ -148,8 +159,8 @@ final class NWConnectionFD: @unchecked Sendable {
                 continue
             }
             if count == 0 {
-                // fd 侧写端已关：给 NWConnection 一个半关闭。
-                conn.send(content: nil, contentContext: .defaultMessage,
+                // fd 侧写端已关：必须用 .finalMessage 才会真正发送 TCP FIN 半关闭。
+                conn.send(content: nil, contentContext: .finalMessage,
                           isComplete: true, completion: .contentProcessed { _ in })
                 return
             }
@@ -327,6 +338,11 @@ final class ProxyStreamFD: @unchecked Sendable {
                   String(cString: strerror(errno)))
             return nil
         }
+        var sockBuf: Int32 = 256 * 1024
+        for sfd in fds {
+            _ = setsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &sockBuf, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &sockBuf, socklen_t(MemoryLayout<Int32>.size))
+        }
         self.fd = fds[0]
         self.peerFD = fds[1]
         self.stream = stream
@@ -397,16 +413,23 @@ final class ProxyStreamFD: @unchecked Sendable {
                 let chunk = buffer.withUnsafeBytes { raw in
                     Data(bytes: raw.baseAddress!, count: count)
                 }
+                final class SendResultBox: @unchecked Sendable {
+                    var error: Error?
+                }
+                let resultBox = SendResultBox()
                 let sem = DispatchSemaphore(value: 0)
                 stream.send(chunk) { error in
-                    if let error {
-                        NSLog("MITM: ProxyStreamFD 写入流失败（丢弃 %lld 字节）：%@",
-                              Int64(chunk.count),
-                              (error as NSError).localizedDescription)
-                    }
+                    resultBox.error = error
                     sem.signal()
                 }
                 sem.wait()
+                if let error = resultBox.error {
+                    NSLog("MITM: ProxyStreamFD 写入流失败（丢弃 %lld 字节）：%@",
+                          Int64(chunk.count),
+                          (error as NSError).localizedDescription)
+                    shutdown(peerFD, SHUT_RDWR)
+                    return
+                }
                 continue
             }
             if count == 0 {

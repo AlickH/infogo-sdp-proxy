@@ -289,7 +289,7 @@ final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
         // 与 WG 一致：计数器不再为日志专门加锁，采样也放宽
         deliverSeq &+= 1
         if deliverSeq <= 12 || deliverSeq % 2000 == 0 {
-            Diag.log(.info, "ts", "deliver #\(deliverSeq) \(packet.count)B")
+            Diag.log(.verbose, "ts", "deliver #\(deliverSeq) \(packet.count)B")
         }
     }
 
@@ -342,7 +342,7 @@ final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
         let peers = obj["peers"] as? [[String: Any]] ?? []
         // summary 只在日志确实落盘时拼：状态每 2 秒轮询一次，级别被压到 info
         // 以上时不该做这份字符串工作。
-        if Diag.isLogging(.info) {
+        if Diag.isLogging(.verbose) {
             let summary = peers.prefix(4).map { p -> String in
                 let ip = p["ip"] as? String ?? "?"
                 let online = (p["online"] as? Bool ?? false) ? "on" : "off"
@@ -350,7 +350,7 @@ final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
                 let relay = p["relay"] as? String ?? ""
                 return "\(ip)/\(online)/\(direct)\(relay.isEmpty ? "" : ":\(relay)")"
             }.joined(separator: " ")
-            Diag.log(.info, "ts-status", "\(state) rx=\(rx) tx=\(tx) peers=\(peers.count) \(summary)")
+            Diag.log(.verbose, "ts-status", "\(state) rx=\(rx) tx=\(tx) peers=\(peers.count) \(summary)")
         }
         healthLock.lock()
         lastBackendState = state

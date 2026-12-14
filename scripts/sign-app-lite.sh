@@ -28,7 +28,7 @@ cp -R "$LITE" "$FULL"
 
 echo "== 2/4 archive / export（Developer ID）"
 rm -rf "$ARCHIVE" "$EXPORT"
-xcodebuild archive -project SDP.xcodeproj -scheme SDP -configuration Release \
+xcodebuild archive -project Flame.xcodeproj -scheme Flame -configuration Release \
     -archivePath "$ARCHIVE" -destination "generic/platform=macOS" \
     -allowProvisioningUpdates >/dev/null
 cat > "$WORK/ExportOptions.plist" <<PLIST

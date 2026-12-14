@@ -35,7 +35,7 @@ if [ "$SKIP_BUILD" = 0 ]; then
         mkdir -p "$dir"
         cp "build/profiles/$profile.provisionprofile" "$dir/$uuid.mobileprovision"
     done
-    xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
+    xcodebuild build -project Flame.xcodeproj -scheme Flame -configuration Release \
         -derivedDataPath "$OUT/DerivedData" \
         CONFIGURATION_BUILD_DIR="$PWD/$OUT/Products" \
         CODE_SIGN_IDENTITY="$IDENTITY" OTHER_CODE_SIGN_FLAGS= \

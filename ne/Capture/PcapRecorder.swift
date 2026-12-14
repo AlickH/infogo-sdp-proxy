@@ -49,7 +49,7 @@ final class PcapRecorder: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private let writeQueue = DispatchQueue(label: "com.alick.sdp.pcap.write",
+    private let writeQueue = DispatchQueue(label: "com.alick.flame.pcap.write",
                                            qos: .utility)
     private var handle: FileHandle?
     private var pending = Data()

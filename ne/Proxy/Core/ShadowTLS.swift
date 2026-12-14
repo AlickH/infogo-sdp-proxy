@@ -93,7 +93,7 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
     private let tls: RealityTLSStream
     private let version: Int
     private let password: String
-    private let workQueue = DispatchQueue(label: "com.alick.sdp.shadowtls.work")
+    private let workQueue = DispatchQueue(label: "com.alick.flame.shadowtls.work")
     private let callbackQueue: DispatchQueue
     private let lock = NSLock()
 
@@ -643,7 +643,7 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
         self.base = base
         self.client = client
         self.queue = queue
-        self.work = DispatchQueue(label: "sdp.shadowtls.v1", qos: .userInitiated)
+        self.work = DispatchQueue(label: "com.alick.flame.shadowtls.v1", qos: .userInitiated)
     }
 
     static func connect(host: String, port: UInt16, sni: String,

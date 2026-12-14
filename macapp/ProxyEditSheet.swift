@@ -221,6 +221,8 @@ struct ProxyEditSheet: View {
                         .buttonStyle(.bordered)
                         .help("支持 OpenVPN 客户端 .ovpn 文件或全文粘贴（含内联 <ca>/<cert>/<key>/<tls-crypt>）；导入会覆盖下方 OpenVPN 字段。")
                     }
+                } else if type.lowercased() == "zerotier" || type.lowercased() == "zt" {
+                    ZeroTierStatusRow(proxyName: existingName ?? name)
                 } else if isTailscale, let app = AppModel.shared {
                     TailscaleAuthRow(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
                         .disabled(readOnly)
@@ -878,6 +880,7 @@ struct ProxyEditSheet: View {
             _ = store.renameProxy(from: existingName, to: updated)
             if existingName != trimmed {
                 MergedTunnel.shared.clearRuntimeConfig(existingName)
+                MergedTunnel.shared.renameSelectionReference(from: existingName, to: trimmed)
             }
         } else {
             _ = store.upsertProxy(updated)
@@ -995,6 +998,58 @@ private struct TailscaleAuthRow: View {
     }
 }
 
+/// ZeroTier 名称下方的本机节点状态行。ZeroTier 没有账号登录与授权链接流程：
+/// 节点以身份地址加入网络，是否授权、分配哪些地址由网络控制器决定，节点侧
+/// 能展示的是本机节点地址（授权时管理员需要它）与已分配地址。
+private struct ZeroTierStatusRow: View {
+    let proxyName: String
+    @State private var snapshot: ZeroTierStatusSnapshot?
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if let snap = snapshot {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    Text("节点地址")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text(snap.address)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(snap.address, forType: .string)
+                    } label: {
+                        Image(systemName: "doc.on.doc").font(.system(size: 10))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("复制节点地址")
+                }
+                Text(snap.assigned.isEmpty
+                     ? "尚未分配本机地址（等待网络控制器批准并下发地址）"
+                     : "本机地址 \(snap.primaryIPv4 ?? snap.assigned.joined(separator: "、"))")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            } else {
+                Text("隧道连接后显示本机节点地址")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .onAppear {
+            MergedTunnel.fetchZeroTierStatus(engineName: proxyName) { data in
+                guard let data, !data.isEmpty else { return }
+                DispatchQueue.main.async {
+                    snapshot = ZeroTierStatusSnapshot.parse(data)
+                }
+            }
+        }
+    }
+}
+
 /// 已登录后的 Tailnet 节点列表。
 ///
 /// 不放进 Form 的 Section：它是运行时状态，不该再套一层配置卡片的包裹。
@@ -1003,8 +1058,32 @@ struct TailnetPeersSheet: View {
     @ObservedObject var ts: TSManager
     @Environment(\.dismiss) private var dismiss
 
+    private let refreshTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
     var body: some View {
         Form {
+            Section {
+                if !ts.loggedIn {
+                    Text("请先在 Tailscale 配置中完成登录")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else {
+                    localNodeRow
+                }
+            } header: {
+                HStack {
+                    Text("本机节点")
+                    Spacer()
+                    Button {
+                        ts.refresh()
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+
             Section {
                 if !ts.loggedIn {
                     Text("请先在 Tailscale 配置中完成登录")
@@ -1023,8 +1102,10 @@ struct TailnetPeersSheet: View {
                 HStack {
                     Text("Tailnet 节点（\(ts.peers.count)）")
                     Spacer()
-                    if !ts.tailnet.isEmpty {
-                        Text(ts.tailnet)
+                    if !ts.peers.isEmpty {
+                        let onlineCount = ts.peers.filter(\.online).count
+                        let directCount = ts.peers.filter(\.direct).count
+                        Text("在线 \(onlineCount) · 直连 \(directCount)")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -1033,50 +1114,196 @@ struct TailnetPeersSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 480, height: 460)
+        .frame(width: 560, height: 520)
         .onAppear {
+            ts.refresh()
+        }
+        .onReceive(refreshTimer) { _ in
             ts.refresh()
         }
     }
 
-    /// 节点行：在线状态、名称、系统、IP 与直连/中继。
-    private func peerRow(_ p: TSPeer) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(p.online ? Color.green : Color.secondary.opacity(0.35))
-                .frame(width: 6, height: 6)
-            Text(p.name.isEmpty ? p.ip : p.name)
-                .font(.system(size: 12))
-                .lineLimit(1)
-            if !p.os.isEmpty {
-                Text(p.os)
-                    .font(.system(size: 9))
+    private var localNodeRow: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(ts.backendState == "Running" ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text("Tailnet")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4).padding(.vertical, 1)
-                    .background(Color.secondary.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                Text(ts.tailnet.isEmpty ? "—" : ts.tailnet)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .textSelection(.enabled)
+                if !ts.tailnet.isEmpty {
+                    copyButton(ts.tailnet, help: "复制 Tailnet 域名")
+                }
+                Spacer(minLength: 8)
+                if ts.rxBytes + ts.txBytes > 0 {
+                    Text("↓ \(formatBytes(ts.rxBytes))  ↑ \(formatBytes(ts.txBytes))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer(minLength: 8)
-            Text(p.ip)
+            ForEach(ts.selfIPs, id: \.self) { ip in
+                HStack(spacing: 6) {
+                    Text(ip.contains(":") ? "IPv6" : "IPv4")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 30, alignment: .leading)
+                    Text(ip)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    copyButton(ip, help: "复制 \(ip)")
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 14)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// 节点行：分行展示域名/连接状态、标签/流量、IPv4、IPv6、直连端点与子网路由，避免信息截断。
+    private func peerRow(_ p: TSPeer) -> some View {
+        let displayName = p.name.isEmpty ? p.ip : p.name
+        let hasTags = !p.os.isEmpty || p.exitNodeActive || p.exitNodeOption || p.hybridPQ
+        let hasTraffic = p.rxBytes + p.txBytes > 0
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(p.online ? Color.green : Color.secondary.opacity(0.35))
+                    .frame(width: 6, height: 6)
+                Text(displayName)
+                    .font(.system(size: 12, weight: .medium))
+                    .textSelection(.enabled)
+                if !p.name.isEmpty {
+                    copyButton(p.name, help: "复制域名：\(p.name)")
+                }
+                Spacer(minLength: 8)
+                if let ms = p.latencyMs, ms > 0 {
+                    Text("\(ms) ms")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Text(connectionLabel(p))
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.direct ? .green : .secondary)
+                    .fixedSize()
+            }
+
+            if hasTags || hasTraffic {
+                HStack(spacing: 6) {
+                    if !p.os.isEmpty {
+                        Text(p.os)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                    if p.exitNodeActive {
+                        Text("出口·使用中")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Color.green.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    } else if p.exitNodeOption {
+                        Text("出口")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                    if p.hybridPQ {
+                        Text("PQ")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Color.indigo.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                    Spacer(minLength: 4)
+                    if hasTraffic {
+                        Text("↓\(formatBytes(p.rxBytes))  ↑\(formatBytes(p.txBytes))")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.leading, 12)
+            }
+
+            if !p.ip.isEmpty {
+                detailLine(label: "IPv4", value: p.ip, copyHelp: "复制 IP：\(p.ip)")
+            }
+            if !p.ipv6.isEmpty {
+                detailLine(label: "IPv6", value: p.ipv6, copyHelp: "复制 IPv6：\(p.ipv6)")
+            }
+            if !p.endpoint.isEmpty {
+                detailLine(label: "端点", value: p.endpoint, copyHelp: "复制端点：\(p.endpoint)")
+            }
+            if !p.routes.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Text("子网")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 28, alignment: .leading)
+                    Text(p.routes.joined(separator: "、"))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 12)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func detailLine(label: String, value: String, copyHelp: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .frame(width: 28, alignment: .leading)
+            Text(value)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
                 .textSelection(.enabled)
-            // 一键复制节点 IP：手抄 100.x 地址很容易错
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(p.ip, forType: .string)
-            } label: {
-                Image(systemName: "doc.on.doc").font(.system(size: 10))
-            }
-            .buttonStyle(.borderless)
-            .help("复制 IP：\(p.ip)")
-            .disabled(p.ip.isEmpty)
-            Text(p.direct ? "直连" : (p.online ? "中继" : "离线"))
-                .font(.system(size: 11))
-                .foregroundStyle(p.direct ? .green : .secondary)
+            copyButton(value, help: copyHelp)
+            Spacer(minLength: 0)
         }
-        .frame(height: 24)
+        .padding(.leading, 12)
+    }
+
+    private func connectionLabel(_ p: TSPeer) -> String {
+        if p.direct { return "直连" }
+        if p.online {
+            return p.relay.isEmpty ? "中继" : "中继 · \(p.relay)"
+        }
+        return "离线"
+    }
+
+    private func copyButton(_ value: String, help: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").font(.system(size: 10))
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+        .disabled(value.isEmpty)
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        let b = Double(max(0, bytes))
+        if b < 1024 { return "\(Int(b))B" }
+        if b < 1024 * 1024 { return String(format: "%.1fK", b / 1024) }
+        if b < 1024 * 1024 * 1024 { return String(format: "%.1fM", b / (1024 * 1024)) }
+        return String(format: "%.2fG", b / (1024 * 1024 * 1024))
     }
 }
 
@@ -1591,6 +1818,911 @@ struct EasyTierStatusSnapshot {
         if let v = any as? Int { return Int64(v) }
         if let v = any as? NSNumber { return v.int64Value }
         return nil
+    }
+}
+
+struct ZeroTierPeerEntry: Identifiable {
+    let address: String
+    let role: String
+    let direct: Bool
+    let latencyMs: Int?
+    let endpoint: String?
+    let ips: [String]
+
+    var id: String { address }
+    var isMoon: Bool { role == "MOON" }
+    var isPlanet: Bool { role == "PLANET" }
+    var isRoot: Bool { isMoon || isPlanet }
+}
+
+/// ZeroTier 运行时状态（对应 ZTNode.statusSnapshot 的 JSON）。
+struct ZeroTierStatusSnapshot {
+    let address: String
+    let network: String
+    let online: Bool
+    let assigned: [String]
+    let routes: [String]
+    let peers: [ZeroTierPeerEntry]
+
+    var primaryIPv4: String? {
+        guard let first = assigned.first(where: { !$0.contains(":") }) else { return nil }
+        if let slash = first.firstIndex(of: "/") {
+            return String(first[..<slash])
+        }
+        return first
+    }
+
+    static func parse(_ data: Data) -> ZeroTierStatusSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let address = root["address"] as? String, !address.isEmpty else {
+            return nil
+        }
+        let rawPeers = root["peers"] as? [[String: Any]] ?? []
+        var peers: [ZeroTierPeerEntry] = []
+        for item in rawPeers {
+            guard let addr = item["address"] as? String, !addr.isEmpty else { continue }
+            let latency = (item["latencyMs"] as? Int) ?? (item["latencyMs"] as? NSNumber)?.intValue
+            let ep = (item["endpoint"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let ips = (item["ips"] as? [String]) ?? []
+            peers.append(ZeroTierPeerEntry(
+                address: addr,
+                role: (item["role"] as? String) ?? "",
+                direct: (item["direct"] as? Bool) ?? false,
+                latencyMs: latency,
+                endpoint: ep,
+                ips: ips
+            ))
+        }
+        peers.sort { lhs, rhs in
+            if lhs.isMoon != rhs.isMoon { return lhs.isMoon }
+            if lhs.isRoot != rhs.isRoot { return lhs.isRoot }
+            if lhs.ips.isEmpty != rhs.ips.isEmpty { return !lhs.ips.isEmpty }
+            if lhs.direct != rhs.direct { return lhs.direct }
+            return lhs.address < rhs.address
+        }
+        return ZeroTierStatusSnapshot(
+            address: address,
+            network: (root["network"] as? String) ?? "",
+            online: (root["online"] as? Bool) ?? false,
+            assigned: (root["assigned"] as? [String]) ?? [],
+            routes: (root["routes"] as? [String]) ?? [],
+            peers: peers
+        )
+    }
+}
+
+/// ZeroTier 节点与连接状态弹窗：由 ZeroTier 卡片按钮触发。
+struct ZeroTierPeersSheet: View {
+    let proxyName: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var loading = true
+    @State private var refreshing = false
+    @State private var snapshot: ZeroTierStatusSnapshot?
+    @State private var errorMessage: String?
+
+    private let refreshTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section {
+                if loading && snapshot == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在获取 ZeroTier 节点状态…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(height: 24)
+                } else if let errorMessage, snapshot == nil {
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if let snap = snapshot {
+                    localNodeRow(snap)
+                }
+            } header: {
+                HStack {
+                    Text("本机节点（\(proxyName)）")
+                    Spacer()
+                    Button {
+                        refresh(silent: false)
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(loading)
+                }
+            }
+
+            Section {
+                if let snap = snapshot {
+                    if snap.peers.isEmpty {
+                        Text("暂无对等节点记录。与网络成员建立通信后会在这里列出。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(snap.peers) { peer in
+                            peerRow(peer)
+                        }
+                    }
+                } else if !loading {
+                    Text("隧道连接并启动 ZeroTier 后会在这里列出对等节点")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("对等节点与根服务器（\(snapshot?.peers.count ?? 0)）")
+            } footer: {
+                Text("这里列出本机实际通信过的对等节点与根服务器；虚拟 IP 在发生通信（ARP）后自动识别，ZeroTier 协议本身不下发控制台节点名称。")
+                    .font(.system(size: 10))
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
+        .frame(width: 540, height: 500)
+        .onAppear {
+            refresh(silent: false)
+        }
+        .onReceive(refreshTimer) { _ in
+            if !refreshing {
+                refresh(silent: true)
+            }
+        }
+    }
+
+    private func refresh(silent: Bool) {
+        guard !refreshing else { return }
+        refreshing = true
+        if !silent {
+            loading = true
+            errorMessage = nil
+        }
+        MergedTunnel.fetchZeroTierStatus(engineName: proxyName) { data in
+            DispatchQueue.main.async {
+                refreshing = false
+                loading = false
+                guard let data, !data.isEmpty else {
+                    if !silent || snapshot == nil {
+                        snapshot = nil
+                        errorMessage = "隧道未连接，或 ZeroTier 节点「\(proxyName)」尚未启动"
+                    }
+                    return
+                }
+                if let parsed = ZeroTierStatusSnapshot.parse(data) {
+                    snapshot = parsed
+                    errorMessage = nil
+                } else if !silent || snapshot == nil {
+                    snapshot = nil
+                    errorMessage = "无法解析 ZeroTier 状态响应"
+                }
+            }
+        }
+    }
+
+    private func localNodeRow(_ snap: ZeroTierStatusSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(snap.online ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text("节点地址")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Text(snap.address)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .textSelection(.enabled)
+                copyButton(snap.address, help: "复制节点地址")
+                Spacer(minLength: 8)
+                Text(snap.online ? "在线" : "离线")
+                    .font(.system(size: 11))
+                    .foregroundStyle(snap.online ? .green : .secondary)
+            }
+            HStack(spacing: 8) {
+                Text("网络")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text(snap.network)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 8) {
+                Text("本机地址")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                if snap.assigned.isEmpty {
+                    Text("尚未分配（等待网络控制器批准并下发地址）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(snap.assigned.joined(separator: "、"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    private func peerRow(_ peer: ZeroTierPeerEntry) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(peer.direct ? Color.green : Color.secondary.opacity(0.35))
+                    .frame(width: 6, height: 6)
+                Text(peer.address)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+                copyButton(peer.address, help: "复制节点地址")
+                if peer.isMoon {
+                    Text("Moon")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                } else if peer.isPlanet {
+                    Text("根服务器")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                Spacer(minLength: 8)
+                if let latencyMs = peer.latencyMs {
+                    Text("\(latencyMs) ms")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Text(peer.direct ? "直连" : "中继")
+                    .font(.system(size: 11))
+                    .foregroundStyle(peer.direct ? .green : .secondary)
+            }
+            if !peer.ips.isEmpty {
+                HStack(spacing: 6) {
+                    Text("虚拟 IP")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 40, alignment: .leading)
+                    Text(peer.ips.joined(separator: "、"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .textSelection(.enabled)
+                    copyButton(peer.ips[0], help: "复制虚拟 IP")
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 14)
+            }
+            if let ep = peer.endpoint {
+                HStack(spacing: 6) {
+                    Text("端点")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 40, alignment: .leading)
+                    Text(ep)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    copyButton(ep, help: "复制端点")
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 14)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func copyButton(_ value: String, help: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").font(.system(size: 10))
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+        .disabled(value.isEmpty)
+    }
+}
+
+// MARK: - WireGuard 状态面板
+
+struct WireGuardPeerEntry: Identifiable, Equatable {
+    let publicKey: String
+    let hasPresharedKey: Bool
+    let endpoint: String
+    let lastHandshake: Int64
+    let rxBytes: UInt64
+    let txBytes: UInt64
+    let keepalive: Int
+    let allowedIPs: [String]
+
+    var id: String { publicKey }
+
+    /// 3 分钟内有握手视为活跃（WireGuard REJECT_AFTER_TIME = 180s）。
+    var isActive: Bool {
+        guard lastHandshake > 0 else { return false }
+        return Date().timeIntervalSince1970 - TimeInterval(lastHandshake) < 180
+    }
+}
+
+struct WireGuardStatusSnapshot: Equatable {
+    let engine: String
+    let addresses: [String]
+    let routes: [String]
+    let dns: [String]
+    let mtu: Int
+    let peers: [WireGuardPeerEntry]
+
+    static func parse(_ data: Data) -> WireGuardStatusSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = root["type"] as? String, type == "wireguard" else {
+            return nil
+        }
+        let rawPeers = root["peers"] as? [[String: Any]] ?? []
+        let peers: [WireGuardPeerEntry] = rawPeers.compactMap { item in
+            guard let pub = item["publicKey"] as? String, !pub.isEmpty else { return nil }
+            let hs = (item["lastHandshake"] as? NSNumber)?.int64Value ?? 0
+            let rx = (item["rxBytes"] as? NSNumber)?.uint64Value ?? 0
+            let tx = (item["txBytes"] as? NSNumber)?.uint64Value ?? 0
+            let ka = (item["keepalive"] as? NSNumber)?.intValue ?? 0
+            return WireGuardPeerEntry(
+                publicKey: pub,
+                hasPresharedKey: (item["hasPresharedKey"] as? Bool) ?? false,
+                endpoint: (item["endpoint"] as? String) ?? "",
+                lastHandshake: hs,
+                rxBytes: rx,
+                txBytes: tx,
+                keepalive: ka,
+                allowedIPs: (item["allowedIPs"] as? [String]) ?? []
+            )
+        }
+        return WireGuardStatusSnapshot(
+            engine: (root["engine"] as? String) ?? "",
+            addresses: (root["addresses"] as? [String]) ?? [],
+            routes: (root["routes"] as? [String]) ?? [],
+            dns: (root["dns"] as? [String]) ?? [],
+            mtu: (root["mtu"] as? NSNumber)?.intValue ?? 1280,
+            peers: peers
+        )
+    }
+}
+
+/// WireGuard 运行状态弹窗：由 WireGuard 卡片按钮触发。
+struct WireGuardStatusSheet: View {
+    let proxyName: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var loading = true
+    @State private var refreshing = false
+    @State private var snapshot: WireGuardStatusSnapshot?
+    @State private var errorMessage: String?
+
+    private let refreshTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section {
+                if loading && snapshot == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在获取 WireGuard 状态…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(height: 24)
+                } else if let errorMessage, snapshot == nil {
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if let snap = snapshot {
+                    localInterfaceRow(snap)
+                }
+            } header: {
+                HStack {
+                    Text("本机接口（\(proxyName)）")
+                    Spacer()
+                    Button {
+                        refresh(silent: false)
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(loading)
+                }
+            }
+
+            Section {
+                if let snap = snapshot {
+                    if snap.peers.isEmpty {
+                        Text("暂无已配置的对端（Peer）。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(snap.peers) { peer in
+                            peerRow(peer)
+                        }
+                    }
+                } else if !loading {
+                    Text("隧道连接并启动 WireGuard 后会在这里列出对端握手与流量状态")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("对端节点（\(snapshot?.peers.count ?? 0)）")
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
+        .frame(width: 560, height: 520)
+        .onAppear {
+            refresh(silent: false)
+        }
+        .onReceive(refreshTimer) { _ in
+            if !refreshing {
+                refresh(silent: true)
+            }
+        }
+    }
+
+    private func refresh(silent: Bool) {
+        guard !refreshing else { return }
+        refreshing = true
+        if !silent {
+            loading = true
+            errorMessage = nil
+        }
+        MergedTunnel.fetchWireGuardStatus(engineName: proxyName) { data in
+            DispatchQueue.main.async {
+                refreshing = false
+                loading = false
+                guard let data, !data.isEmpty else {
+                    if !silent || snapshot == nil {
+                        snapshot = nil
+                        errorMessage = "隧道未连接，或 WireGuard 节点「\(proxyName)」尚未启动"
+                    }
+                    return
+                }
+                if let parsed = WireGuardStatusSnapshot.parse(data) {
+                    snapshot = parsed
+                    errorMessage = nil
+                } else if !silent || snapshot == nil {
+                    snapshot = nil
+                    errorMessage = "无法解析 WireGuard 状态响应"
+                }
+            }
+        }
+    }
+
+    private func localInterfaceRow(_ snap: WireGuardStatusSnapshot) -> some View {
+        let anyActive = snap.peers.contains(where: \.isActive)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(anyActive ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text(proxyName)
+                    .font(.system(size: 12, weight: .medium))
+                Text("MTU \(snap.mtu)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                Spacer(minLength: 8)
+                Text(anyActive ? "已握手" : "待握手")
+                    .font(.system(size: 11))
+                    .foregroundStyle(anyActive ? .green : .secondary)
+            }
+            if !snap.addresses.isEmpty {
+                detailLine(label: "本机地址", value: snap.addresses.joined(separator: "、"), copyValue: snap.addresses[0], copyHelp: "复制本机地址")
+            }
+            if !snap.dns.isEmpty {
+                detailLine(label: "DNS", value: snap.dns.joined(separator: "、"), copyValue: snap.dns[0], copyHelp: "复制 DNS")
+            }
+            if !snap.routes.isEmpty {
+                detailLine(label: "路由", value: snap.routes.joined(separator: "、"), copyValue: snap.routes.joined(separator: ", "), copyHelp: "复制路由列表")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func peerRow(_ peer: WireGuardPeerEntry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(peer.isActive ? Color.green : Color.secondary.opacity(0.35))
+                    .frame(width: 6, height: 6)
+                Text(peer.endpoint.isEmpty ? "未指定端点" : peer.endpoint)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .textSelection(.enabled)
+                if !peer.endpoint.isEmpty {
+                    copyButton(peer.endpoint, help: "复制端点")
+                }
+                if peer.hasPresharedKey {
+                    Text("PSK")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.purple.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                Spacer(minLength: 8)
+                Text(Self.formatRelativeTime(peer.lastHandshake, emptyLabel: "未握手"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(peer.isActive ? .green : .secondary)
+            }
+            detailLine(label: "公钥", value: peer.publicKey, copyValue: peer.publicKey, copyHelp: "复制公钥")
+            if !peer.allowedIPs.isEmpty {
+                detailLine(label: "允许网段", value: peer.allowedIPs.joined(separator: "、"), copyValue: peer.allowedIPs.joined(separator: ", "), copyHelp: "复制允许网段")
+            }
+            HStack(spacing: 6) {
+                Text("流量")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 48, alignment: .leading)
+                Text("↓ \(Self.formatBytes(peer.rxBytes))   ↑ \(Self.formatBytes(peer.txBytes))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if peer.keepalive > 0 {
+                    Text("· 保活 \(peer.keepalive)s")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 14)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func detailLine(label: String, value: String, copyValue: String? = nil, copyHelp: String = "") -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .frame(width: 48, alignment: .leading)
+                .padding(.top, 1)
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.primary.opacity(0.85))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let copyValue, !copyValue.isEmpty {
+                copyButton(copyValue, help: copyHelp)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 14)
+    }
+
+    private func copyButton(_ value: String, help: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").font(.system(size: 10))
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+        .disabled(value.isEmpty)
+    }
+
+    static func formatBytes(_ bytes: UInt64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        let kb = Double(bytes) / 1024.0
+        if kb < 1024 { return String(format: "%.1f KB", kb) }
+        let mb = kb / 1024.0
+        if mb < 1024 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.2f GB", mb / 1024.0)
+    }
+
+    static func formatRelativeTime(_ unixSec: Int64, emptyLabel: String) -> String {
+        guard unixSec > 0 else { return emptyLabel }
+        let delta = max(0, Int(Date().timeIntervalSince1970) - Int(unixSec))
+        if delta < 5 { return "刚刚" }
+        if delta < 60 { return "\(delta) 秒前" }
+        if delta < 3600 { return "\(delta / 60) 分钟前" }
+        if delta < 86400 { return "\(delta / 3600) 小时前" }
+        return "\(delta / 86400) 天前"
+    }
+}
+
+// MARK: - OpenVPN 状态面板
+
+struct OpenVPNStatusSnapshot: Equatable {
+    let engine: String
+    let connected: Bool
+    let server: String
+    let proto: String
+    let localIP: String
+    let assigned: [String]
+    let gateway: String
+    let routes: [String]
+    let dns: [String]
+    let mtu: Int
+    let cipher: String
+    let tlsVersion: String
+    let tlsCipher: String
+    let peerID: Int
+    let keyID: Int
+    let outKeyID: Int
+    let rxPackets: UInt64
+    let txPackets: UInt64
+    let rxBytes: UInt64
+    let txBytes: UInt64
+    let lastReceive: Int64
+    let error: String
+
+    static func parse(_ data: Data) -> OpenVPNStatusSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = root["type"] as? String, type == "openvpn" else {
+            return nil
+        }
+        let state = (root["state"] as? String) ?? ""
+        return OpenVPNStatusSnapshot(
+            engine: (root["engine"] as? String) ?? "",
+            connected: state == "connected",
+            server: (root["server"] as? String) ?? "",
+            proto: (root["proto"] as? String) ?? "",
+            localIP: (root["localIP"] as? String) ?? "",
+            assigned: (root["assigned"] as? [String]) ?? [],
+            gateway: (root["gateway"] as? String) ?? "",
+            routes: (root["routes"] as? [String]) ?? [],
+            dns: (root["dns"] as? [String]) ?? [],
+            mtu: (root["mtu"] as? NSNumber)?.intValue ?? 1500,
+            cipher: (root["cipher"] as? String) ?? "",
+            tlsVersion: (root["tlsVersion"] as? String) ?? "",
+            tlsCipher: (root["tlsCipher"] as? String) ?? "",
+            peerID: (root["peerID"] as? NSNumber)?.intValue ?? -1,
+            keyID: (root["keyID"] as? NSNumber)?.intValue ?? 0,
+            outKeyID: (root["outKeyID"] as? NSNumber)?.intValue ?? 0,
+            rxPackets: (root["rxPackets"] as? NSNumber)?.uint64Value ?? 0,
+            txPackets: (root["txPackets"] as? NSNumber)?.uint64Value ?? 0,
+            rxBytes: (root["rxBytes"] as? NSNumber)?.uint64Value ?? 0,
+            txBytes: (root["txBytes"] as? NSNumber)?.uint64Value ?? 0,
+            lastReceive: (root["lastReceive"] as? NSNumber)?.int64Value ?? 0,
+            error: (root["error"] as? String) ?? ""
+        )
+    }
+}
+
+/// OpenVPN 运行状态弹窗：由 OpenVPN 卡片按钮触发。
+struct OpenVPNStatusSheet: View {
+    let proxyName: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var loading = true
+    @State private var refreshing = false
+    @State private var snapshot: OpenVPNStatusSnapshot?
+    @State private var errorMessage: String?
+
+    private let refreshTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section {
+                if loading && snapshot == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在获取 OpenVPN 状态…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(height: 24)
+                } else if let errorMessage, snapshot == nil {
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if let snap = snapshot {
+                    connectionSection(snap)
+                }
+            } header: {
+                HStack {
+                    Text("连接状态（\(proxyName)）")
+                    Spacer()
+                    Button {
+                        refresh(silent: false)
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(loading)
+                }
+            }
+
+            if let snap = snapshot {
+                Section("加密与会话") {
+                    cryptoSection(snap)
+                }
+
+                Section("网络与路由") {
+                    networkSection(snap)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
+        .frame(width: 560, height: 520)
+        .onAppear {
+            refresh(silent: false)
+        }
+        .onReceive(refreshTimer) { _ in
+            if !refreshing {
+                refresh(silent: true)
+            }
+        }
+    }
+
+    private func refresh(silent: Bool) {
+        guard !refreshing else { return }
+        refreshing = true
+        if !silent {
+            loading = true
+            errorMessage = nil
+        }
+        MergedTunnel.fetchOpenVPNStatus(engineName: proxyName) { data in
+            DispatchQueue.main.async {
+                refreshing = false
+                loading = false
+                guard let data, !data.isEmpty else {
+                    if !silent || snapshot == nil {
+                        snapshot = nil
+                        errorMessage = "隧道未连接，或 OpenVPN 节点「\(proxyName)」尚未启动"
+                    }
+                    return
+                }
+                if let parsed = OpenVPNStatusSnapshot.parse(data) {
+                    snapshot = parsed
+                    errorMessage = nil
+                } else if !silent || snapshot == nil {
+                    snapshot = nil
+                    errorMessage = "无法解析 OpenVPN 状态响应"
+                }
+            }
+        }
+    }
+
+    private func connectionSection(_ snap: OpenVPNStatusSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(snap.connected ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text(snap.server.isEmpty ? proxyName : snap.server)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .textSelection(.enabled)
+                if !snap.server.isEmpty {
+                    copyButton(snap.server, help: "复制服务器地址")
+                }
+                if !snap.proto.isEmpty {
+                    Text(snap.proto)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                Spacer(minLength: 8)
+                Text(snap.connected ? "已连接" : "未连接")
+                    .font(.system(size: 11))
+                    .foregroundStyle(snap.connected ? .green : .secondary)
+            }
+            HStack(spacing: 6) {
+                Text("流量")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 56, alignment: .leading)
+                Text("↓ \(WireGuardStatusSheet.formatBytes(snap.rxBytes)) (\(snap.rxPackets) 包)   ↑ \(WireGuardStatusSheet.formatBytes(snap.txBytes)) (\(snap.txPackets) 包)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 14)
+            if snap.lastReceive > 0 {
+                detailLine(label: "最近收包", value: WireGuardStatusSheet.formatRelativeTime(snap.lastReceive, emptyLabel: "—"))
+            }
+            if !snap.error.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Text("错误")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
+                        .frame(width: 56, alignment: .leading)
+                        .padding(.top, 1)
+                    Text(snap.error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 14)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func cryptoSection(_ snap: OpenVPNStatusSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            detailLine(label: "数据加密", value: snap.cipher.isEmpty ? "—" : snap.cipher)
+            if !snap.tlsVersion.isEmpty || !snap.tlsCipher.isEmpty {
+                let tlsSummary = [snap.tlsVersion, snap.tlsCipher].filter { !$0.isEmpty }.joined(separator: " / ")
+                detailLine(label: "控制通道", value: tlsSummary)
+            }
+            let sessionInfo: String = {
+                var parts: [String] = []
+                if snap.peerID >= 0 {
+                    parts.append("P_DATA_V2 (peer-id \(snap.peerID))")
+                } else {
+                    parts.append("P_DATA_V1")
+                }
+                parts.append("key-id in:\(snap.keyID) out:\(snap.outKeyID)")
+                return parts.joined(separator: " · ")
+            }()
+            detailLine(label: "会话参数", value: sessionInfo)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func networkSection(_ snap: OpenVPNStatusSnapshot) -> some View {
+        let localAddrs = snap.assigned.isEmpty ? (snap.localIP.isEmpty ? [] : [snap.localIP]) : snap.assigned
+        return VStack(alignment: .leading, spacing: 5) {
+            if !localAddrs.isEmpty {
+                detailLine(label: "本机地址", value: localAddrs.joined(separator: "、"), copyValue: localAddrs[0], copyHelp: "复制本机地址")
+            } else {
+                detailLine(label: "本机地址", value: "尚未分配")
+            }
+            if !snap.gateway.isEmpty {
+                detailLine(label: "网关", value: snap.gateway, copyValue: snap.gateway, copyHelp: "复制网关")
+            }
+            detailLine(label: "MTU", value: "\(snap.mtu)")
+            if !snap.dns.isEmpty {
+                detailLine(label: "DNS", value: snap.dns.joined(separator: "、"), copyValue: snap.dns[0], copyHelp: "复制 DNS")
+            }
+            if !snap.routes.isEmpty {
+                detailLine(label: "下发路由", value: snap.routes.joined(separator: "、"), copyValue: snap.routes.joined(separator: ", "), copyHelp: "复制路由列表")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func detailLine(label: String, value: String, copyValue: String? = nil, copyHelp: String = "") -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .frame(width: 56, alignment: .leading)
+                .padding(.top, 1)
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.primary.opacity(0.85))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let copyValue, !copyValue.isEmpty {
+                copyButton(copyValue, help: copyHelp)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 14)
+    }
+
+    private func copyButton(_ value: String, help: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").font(.system(size: 10))
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+        .disabled(value.isEmpty)
     }
 }
 

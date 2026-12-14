@@ -33,7 +33,7 @@ OUT_PKG="build/FlameHelper.pkg"
 if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "==> 生成 Xcode 工程并编译 FlameHelper (Release)"
     xcodegen generate >/dev/null
-    xcodebuild build -project SDP.xcodeproj -scheme FlameHelper \
+    xcodebuild build -project Flame.xcodeproj -scheme FlameHelper \
         -configuration Release -derivedDataPath build/DerivedData \
         > /tmp/flame-helper-pkg-build.log 2>&1 \
         || { echo "编译失败，详见 /tmp/flame-helper-pkg-build.log" >&2; tail -25 /tmp/flame-helper-pkg-build.log >&2; exit 1; }

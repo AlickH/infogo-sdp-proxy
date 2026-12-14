@@ -324,6 +324,8 @@ final class HTTP2Request: @unchecked Sendable {
 // MARK: - 客户端
 
 final class HTTP2Client: @unchecked Sendable {
+    /// 可选协议级异常诊断回调（由 NE 主控挂接，独立单测默认 nil 零开销）。
+    nonisolated(unsafe) static var diagnosticSink: (@Sendable (_ stage: String, _ message: String) -> Void)?
     private let queue = DispatchQueue(label: "masque.h2.client")
     /// TLS 传输抽象：默认实现是 HTTP2TLSStream 的零逻辑适配（行为不变）；
     /// TrustTunnel 的 ech-opts/client-fingerprint 会注入 BoringTLS/RealityTLS
@@ -935,6 +937,9 @@ final class HTTP2Client: @unchecked Sendable {
                     | UInt32(payload[payload.startIndex + 2]) << 8
                     | UInt32(payload[payload.startIndex + 3])
                 : 0
+            if code != 0 {
+                Self.diagnosticSink?("h2_rst", "stream=\(streamID) code=\(code)")
+            }
             request.fail(HTTP2Error.streamClosed(
                 "流被重置 (code=\(code))"))
         case .goaway:
@@ -946,6 +951,7 @@ final class HTTP2Client: @unchecked Sendable {
                 | UInt32(payload[payload.startIndex + 5]) << 16
                 | UInt32(payload[payload.startIndex + 6]) << 8
                 | UInt32(payload[payload.startIndex + 7])
+            Self.diagnosticSink?("h2_goaway", "code=\(code)")
             fail(HTTP2Error.connection("收到 GOAWAY (code=\(code))"))
         case .pushPromise:
             fail(HTTP2Error.protocolViolation("服务端发送了 PUSH_PROMISE"))
@@ -1109,6 +1115,7 @@ final class HTTP2Client: @unchecked Sendable {
     private func fail(_ error: Error) {
         masqueLog("h2 失败: \(error)")
         guard failed == nil else { return }
+        Self.diagnosticSink?("h2_error", "\(error)")
         failed = error
         closing = true
         livenessLock.lock()
@@ -1321,12 +1328,14 @@ final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
     private var alive = true
     private let onClose: @Sendable () -> Void
 
-    init(host: String, port: UInt16, iface: NWInterface, onClose: @escaping @Sendable () -> Void) {
+    init(host: String, port: UInt16, iface: NWInterface,
+         skipVerify: Bool = false,
+         onClose: @escaping @Sendable () -> Void) {
         self.onClose = onClose
         self.client = HTTP2Client(
             host: host, port: port, sni: host,
             privateKeyDER: nil, certificateDER: nil,
-            pinnedServerKeyDER: nil, skipVerify: false,
+            pinnedServerKeyDER: nil, skipVerify: skipVerify,
             allowMissingALPN: false
         ) { queue in
             H2NWConnectionBridge(host: host, port: port, iface: iface, queue: queue)

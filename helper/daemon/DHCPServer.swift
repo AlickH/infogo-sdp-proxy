@@ -1583,28 +1583,6 @@ final class DHCPServer: @unchecked Sendable {
         return (true, nil)
     }
 
-    private static let helperLogPath = "/tmp/flame-helper.log"
-    nonisolated(unsafe) private static let logDateFormatter = ISO8601DateFormatter()
-
-    private static func appendLogLocked(_ line: String) {
-        let ts = logDateFormatter.string(from: Date())
-        let full = "\(ts) [dhcp] \(line)\n"
-        guard let data = full.data(using: .utf8) else { return }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: helperLogPath),
-           let size = attrs[.size] as? UInt64, size > 512 * 1024 {
-            try? Data().write(to: URL(fileURLWithPath: helperLogPath), options: .atomic)
-        }
-        if FileManager.default.fileExists(atPath: helperLogPath),
-           let fh = FileHandle(forWritingAtPath: helperLogPath) {
-            defer { try? fh.close() }
-            _ = try? fh.seekToEnd()
-            try? fh.write(contentsOf: data)
-        } else {
-            try? data.write(to: URL(fileURLWithPath: helperLogPath), options: .atomic)
-            chmod(helperLogPath, 0o644)
-        }
-    }
-
     private func handleInboundFrame(_ frame: Data) {
         guard let udp = RawFrameCodec.parseEthernetIPv4UDPFrame(frame),
               udp.dstPort == 67,
@@ -1657,9 +1635,9 @@ final class DHCPServer: @unchecked Sendable {
             if let action {
                 let yiStr = action.reply.yiaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: action.reply.yiaddr)) : "-"
                 let txType = action.reply.messageType.map { String(describing: $0) } ?? "?"
-                Self.appendLogLocked("RX \(rxType) mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> TX \(txType) yi=\(yiStr) bcast=\(action.broadcast)")
+                HelperLog.log(.info, "dhcp", "RX \(rxType) mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> TX \(txType) yi=\(yiStr) bcast=\(action.broadcast)")
             } else {
-                Self.appendLogLocked("RX \(rxType) mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> ignored")
+                HelperLog.log(.info, "dhcp", "RX \(rxType) mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> ignored")
             }
         }
     }

@@ -66,7 +66,7 @@ final class LANDnsForwarder: @unchecked Sendable {
         stop()
 
         guard let ufd = makeBoundSocket(type: SOCK_DGRAM, addr: addr) else {
-            fputs("FlameHelper: LANDnsForwarder UDP bind \(bindIP):53 failed errno=\(errno)\n", stderr)
+            HelperLog.log(.error, "lan-dns", "LANDnsForwarder UDP bind \(bindIP):53 failed errno=\(errno)")
             return false
         }
         var tfd = makeBoundSocket(type: SOCK_STREAM, addr: addr) ?? -1

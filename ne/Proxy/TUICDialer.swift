@@ -705,7 +705,7 @@ actor TUICSwiftCore: TUICCoreHandle {
         config.keepAliveMaxIdle = Self.heartbeatMaxIdle
         config.sessionCache = QUICSessionCache.shared
         config.enableEarlyData = reduceRTT
-        if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
+        if let qlog = ProcessInfo.processInfo.environment["FLAME_SWIFT_QUIC_QLOG"],
            !qlog.isEmpty {
             config.qlogPath = qlog
         }

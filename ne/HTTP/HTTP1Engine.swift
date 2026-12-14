@@ -209,11 +209,9 @@ enum HTTP1Engine {
             let defaultIsIPLiteral = IPPrefix.parseIP(defaultHostOnly) != nil
                 || defaultHostOnly.contains(":")
             if !defaultHostOnly.isEmpty, !defaultIsIPLiteral {
-                var normalizedDefault = defaultHostOnly
-                if let defaultRawPort, defaultRawPort != 443 {
-                    normalizedDefault += ":\(defaultRawPort)"
-                }
-                if headHostForSNI != normalizedDefault {
+                // `headHostForSNI` 已由 `head.host` 剥离端口，统一仅比较规范主机名，
+                // 避免非 443 端口的 HTTP/2 MITM（defaultHost 含 `:port`）恒误判 502。
+                if headHostForSNI != defaultHostOnly {
                     let reason = "Host 与 SNI 不一致：Host=\(headHostForSNI)，SNI=\(defaultHostOnly)"
                     options.log(reason)
                     _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
@@ -592,10 +590,10 @@ enum HTTP1Engine {
                 }
                 if isReqChunked {
                     let readLimit = (requestBodyRule != nil || graphqlProbeWanted) ? Self.bodyRewriteLimit : scriptReqLimit
-                    let (wire, complete, exceeded) = await readChunked(
+                    let (wire, chunkOutcome) = await readChunked(
                         client, prefix: earlyBody, limit: readLimit,
                         label: "请求体", log: options.log)
-                    if complete && !exceeded {
+                    if chunkOutcome == .complete {
                         bufferedWireBody = wire
                         if requestBodyRule != nil && !hasReqScript && !graphqlProbeWanted {
                             decodedReqBody = Data()
@@ -1056,7 +1054,7 @@ enum HTTP1Engine {
             var stopped = false
             do {
                 while !stopped {
-                    if let remaining, remaining == 0 { break }
+                    if !isWebSocketRequest, let remaining, remaining == 0 { break }
                     let want = remaining.map { min(64 * 1024, $0) } ?? 64 * 1024
                     guard let data = try await client.receive(want) else {
                         if let declared = pumpDeclaredLength, received < declared {
@@ -1533,12 +1531,16 @@ enum HTTP1Engine {
                 if canBufferResponse {
                     let wireBody: Data
                     let complete: Bool
-                    let exceeded: Bool
+                    let bodyFullyDone: Bool
                     if origIsChunked {
                         let readLimit = hasRespBodyRule ? Self.bodyRewriteLimit : scriptRespLimit
-                        (wireBody, complete, exceeded) = await readChunked(
+                        let (wire, chunkOutcome) = await readChunked(
                             server, prefix: bodyPrefix, limit: readLimit,
                             label: "响应体", log: log)
+                        wireBody = wire
+                        complete = (chunkOutcome == .complete)
+                        // malformed / exceeded 时流尚未 EOF，不能把 bodyHandled 标 true 截断剩余字节
+                        bodyFullyDone = (chunkOutcome == .complete || chunkOutcome == .eof)
                     } else {
                         let declared = origDeclaredLen ?? 0
                         let (readData, ok) = await readExactly(
@@ -1546,10 +1548,10 @@ enum HTTP1Engine {
                             label: "响应体", log: log)
                         wireBody = readData
                         complete = ok
-                        exceeded = false
+                        bodyFullyDone = true
                     }
 
-                    if complete && !exceeded {
+                    if complete {
                         // 完整缓冲的 chunked wire 里含终止块 trailers，解析一次交给调用方落事务。
                         if origIsChunked {
                             onResponseTrailers?(HTTPBodyDecoder.chunkedTrailers(in: wireBody))
@@ -1676,10 +1678,10 @@ enum HTTP1Engine {
                             if !wireBody.isEmpty { try await client.send(wireBody) }
                             return (finalHead,
                                     forwardedBytes + UInt64(headData.count + wireBody.count),
-                                    wireBody, !exceeded)
+                                    wireBody, bodyFullyDone)
                         } catch {
                             log("转发响应失败：\(error)")
-                            return (finalHead, 0, Data(), !exceeded)
+                            return (finalHead, 0, Data(), bodyFullyDone)
                         }
                     }
                 }
@@ -1759,42 +1761,49 @@ enum HTTP1Engine {
         return (body, true)
     }
 
+    private enum ChunkedReadOutcome {
+        case complete
+        case exceeded
+        case eof
+        case malformed
+    }
+
     /// 增量式读取完整 HTTP/1.1 chunked 编码正文（至终止块 `0\r\n...\r\n`），O(N) 线性时间，带 `limit` 字节上限保护。
     private static func readChunked(_ stream: Stream, prefix: Data, limit: Int,
                                     label: String,
                                     log: @escaping @Sendable (String) -> Void)
-        async -> (wire: Data, complete: Bool, exceeded: Bool) {
+        async -> (wire: Data, outcome: ChunkedReadOutcome) {
         var wire = prefix
         var parser = HTTPBodyDecoder.ChunkedStreamParser()
         switch parser.feed(prefix) {
         case .complete:
-            return (wire, true, false)
+            return (wire, .complete)
         case .malformed:
-            return (wire, false, false)
+            return (wire, .malformed)
         case .needMore:
             break
         }
         while true {
             if wire.count >= limit {
-                return (wire, false, true)
+                return (wire, .exceeded)
             }
             do {
                 guard let chunk = try await stream.receive(min(64 * 1024, limit - wire.count)) else {
-                    return (wire, false, false)
+                    return (wire, .eof)
                 }
                 if chunk.isEmpty { continue }
                 wire.append(chunk)
                 switch parser.feed(chunk) {
                 case .complete:
-                    return (wire, true, false)
+                    return (wire, .complete)
                 case .malformed:
-                    return (wire, false, false)
+                    return (wire, .malformed)
                 case .needMore:
                     continue
                 }
             } catch {
                 log("读 chunked \(label)失败：\(error)")
-                return (wire, false, false)
+                return (wire, .eof)
             }
         }
     }
@@ -2120,10 +2129,10 @@ enum HTTP1Engine {
         if head.status == 204 || head.status == 304 {
             body = Data()
         } else if isChunked {
-            let (wire, complete, exceeded) = await readChunked(
+            let (wire, chunkOutcome) = await readChunked(
                 stream, prefix: bodyPrefix, limit: Self.mapRemoteBodyLimit,
                 label: "Map Remote 响应体", log: log)
-            guard complete, !exceeded else {
+            guard chunkOutcome == .complete else {
                 log("Map Remote chunked 响应体不完整或超限")
                 return nil
             }

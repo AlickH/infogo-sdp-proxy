@@ -18,7 +18,7 @@ if [ -f "$VENDOR_LIB" ]; then
     echo "Vendor framework 的 mihomo 字符串数: $n"
     if [ "$n" -ne 0 ]; then echo "FAIL Vendor framework 仍含 mihomo"; fail=1; fi
 fi
-NE_BIN="build/lite/SDP.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE"
+NE_BIN="build/lite/Flame.app/Contents/PlugIns/FlameNE.appex/Contents/MacOS/FlameNE"
 if [ -f "$NE_BIN" ]; then
     n=$(strings -a "$NE_BIN" | grep -c 'metacubex/mihomo' || true)
     echo "构建产物 SDPNE 的 mihomo 字符串数: $n"

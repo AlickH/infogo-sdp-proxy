@@ -65,7 +65,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         self.base = base
         self.client = client
         self.queue = queue
-        self.work = DispatchQueue(label: "sdp.boringtls", qos: .userInitiated)
+        self.work = DispatchQueue(label: "com.alick.flame.boringtls", qos: .userInitiated)
     }
 
     /// 建流并完成握手。失败时底层流会被取消。

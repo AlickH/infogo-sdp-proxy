@@ -3,7 +3,7 @@ import FlameShared
 
 extension Notification.Name {
     /// 工具栏「+」请求新建扩展，由扩展页弹表单。
-    static let addonCreateRequested = Notification.Name("sdp.addon.createRequested")
+    static let addonCreateRequested = Notification.Name("flame.addon.createRequested")
 }
 
 /// 「扩展」页：管理叠加在主配置之上的 Addon。

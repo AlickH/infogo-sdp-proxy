@@ -1,6 +1,7 @@
 import Foundation
 import os
 import Synchronization
+import Darwin
 
 /// 扩展侧的诊断日志。
 ///
@@ -10,7 +11,7 @@ import Synchronization
 ///
 /// 载体换成 .appex 后扩展是**沙箱进程**，`/tmp` 不再可写，必须落到 App Group
 /// 容器里：这是沙箱进程与宿主 App 都能访问的固定位置。
-/// 路径：~/Library/Group Containers/<app-group>/sdpne.log
+/// 路径：~/Library/Group Containers/<app-group>/flame-ne.log（超过 4MB 滚动到 flame-ne.log.1）
 ///
 /// 日志调用线程只做 `os_log` + `queue.async`，**不格式化、不拿锁、不碰文件**；
 /// 所有格式化与批量写盘都在串行 utility 队列上完成。
@@ -26,6 +27,16 @@ enum Diag {
             lhs.rawValue < rhs.rawValue
         }
 
+        var code: String {
+            switch self {
+            case .verbose: return "V"
+            case .info: return "I"
+            case .notify: return "N"
+            case .warning: return "W"
+            case .error: return "E"
+            }
+        }
+
         static func parse(_ raw: String?) -> Level? {
             guard let raw else { return nil }
             switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
@@ -39,20 +50,37 @@ enum Diag {
         }
     }
 
+    #if DEBUG
+    static let defaultLevel: Level = .verbose
+    #else
+    /// release 默认只落 info 及以上：verbose 的连接级日志在短连接密集时是固定写盘税。
+    static let defaultLevel: Level = .info
+    #endif
+
+    private static let processID: Int32 = getpid()
+
     /// 只由 `queue` 访问。
-    nonisolated(unsafe) private static let formatter = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let formatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
     nonisolated(unsafe) private static var buffer: [String] = []
     nonisolated(unsafe) private static var flushLines: [String] = []
     nonisolated(unsafe) private static var flushScheduled = false
     nonisolated(unsafe) private static var wroteSinceSizeCheck = 0
     private static let levelLock = NSLock()
-    #if DEBUG
-    nonisolated(unsafe) private static var _minLevel: Level = .verbose
-    #else
-    /// release 默认只落 info 及以上：verbose 的连接级日志在短连接密集时是固定写盘税。
-    nonisolated(unsafe) private static var _minLevel: Level = .info
-    #endif
+    nonisolated(unsafe) private static var _minLevel: Level = defaultLevel
     nonisolated(unsafe) private static var osLogCache: [String: OSLog] = [:]
+
+    /// 高频同类日志限流状态：按 key 折叠窗口内重复消息，放行时附带折叠条数。
+    private struct RateBucket {
+        var lastLoggedNs: UInt64
+        var suppressed: Int
+    }
+    private static let rateLock = NSLock()
+    nonisolated(unsafe) private static var rateBuckets: [String: RateBucket] = [:]
+    private static let maxRateBuckets = 256
 
     static var currentLogLevel: Level {
         levelLock.lock(); defer { levelLock.unlock() }
@@ -72,7 +100,7 @@ enum Diag {
     }
 
     static func setLogLevel(_ raw: String?) {
-        setLogLevel(Level.parse(raw) ?? .verbose)
+        setLogLevel(Level.parse(raw) ?? defaultLevel)
     }
 
     static func inferredLevel(tag: String, message: String) -> Level {
@@ -98,11 +126,11 @@ enum Diag {
         }
     }
 
-    private static let queue = DispatchQueue(label: "com.alick.sdp.diag.write",
+    private static let queue = DispatchQueue(label: "com.alick.flame.diag.write",
                                              qos: .utility)
     private static let flushDelay: TimeInterval = 0.5
     private static let maxBufferedLines = 512
-    private static let sizeCheckInterval = 4096
+    private static let sizeCheckInterval = 1024
     private static let maxLogSize = 4 * 1024 * 1024
 
     /// 自检/诊断注入点：非 nil 时每条日志额外投递给它（生产恒为 nil）。
@@ -120,18 +148,63 @@ enum Diag {
         levelLock.unlock()
     }
 
-    /// App Group 容器内的日志文件（进程级缓存，避免每次落盘重复查容器目录）。
-    private static let cachedPath: String? = {
-        guard let base = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")
-        else { return nil }
-        return base.appendingPathComponent("sdpne.log").path
-    }()
+    /// App Group 容器根目录（进程级缓存，避免重复进 containermanager XPC）。
+    static let containerURL: URL? = FileManager.default
+        .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")
+
+    /// App Group 容器内的日志文件。
+    private static let cachedPath: String? = containerURL?.appendingPathComponent("flame-ne.log").path
 
     static var path: String? { cachedPath }
 
     static func log(_ tag: String, _ message: String) {
         log(inferredLevel(tag: tag, message: message), tag, message)
+    }
+
+    /// 高频限流日志：同一 `key` 在 `window` 秒内只放行首条，后续仅递增折叠计数；
+    /// 窗口过后再次放行时附带 `(已折叠 N 条同类日志)`，避免断网/故障循环把日志现场冲空。
+    static func logRateLimited(_ level: Level, _ tag: String, key: String,
+                               window: TimeInterval = 10,
+                               _ message: @autoclosure () -> String) {
+        guard isLogging(level) else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let windowNs = UInt64(max(0.1, window) * 1_000_000_000)
+
+        rateLock.lock()
+        let suppressedToReport: Int
+        if var bucket = rateBuckets[key] {
+            if nowNs &- bucket.lastLoggedNs < windowNs {
+                bucket.suppressed += 1
+                rateBuckets[key] = bucket
+                rateLock.unlock()
+                return
+            }
+            suppressedToReport = bucket.suppressed
+            bucket.lastLoggedNs = nowNs
+            bucket.suppressed = 0
+            rateBuckets[key] = bucket
+        } else {
+            if rateBuckets.count >= maxRateBuckets {
+                // 清理超过 2 个窗口的旧键；若仍满则删最旧的一半
+                let staleCutoff = windowNs &* 2
+                rateBuckets = rateBuckets.filter { nowNs &- $0.value.lastLoggedNs < staleCutoff }
+                if rateBuckets.count >= maxRateBuckets {
+                    let drop = rateBuckets.sorted { $0.value.lastLoggedNs < $1.value.lastLoggedNs }
+                        .prefix(maxRateBuckets / 2)
+                    for item in drop { rateBuckets.removeValue(forKey: item.key) }
+                }
+            }
+            suppressedToReport = 0
+            rateBuckets[key] = RateBucket(lastLoggedNs: nowNs, suppressed: 0)
+        }
+        rateLock.unlock()
+
+        let text = message()
+        if suppressedToReport > 0 {
+            log(level, tag, "\(text) (已折叠 \(suppressedToReport) 条同类日志)")
+        } else {
+            log(level, tag, text)
+        }
     }
 
     /// 显式级别日志。级别低于当前阈值时 `message` 不求值，调用点写在里面的
@@ -167,8 +240,11 @@ enum Diag {
         if let sink { sink(tag, text) }
         if let streamHandler { streamHandler(level, tag, text) }
 
+        let now = Date()
+        let code = level.code
+        let pid = processID
         queue.async {
-            let line = "\(formatter.string(from: Date())) [\(tag)] \(text)\n"
+            let line = "\(formatter.string(from: now)) [\(code)] [pid=\(pid)] [\(tag)] \(text)\n"
             buffer.append(line)
             if buffer.count >= maxBufferedLines {
                 flushLocked()
@@ -187,6 +263,52 @@ enum Diag {
         queue.sync { flushLocked() }
     }
 
+    /// 统计当前进程打开的 FD 数量（供 state.json 长期监测 FD 泄漏，沙箱安全、无文件系统访问）。
+    static func openFDCount() -> Int {
+        var rl = rlimit()
+        var limit = 4096
+        if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
+            let cur = Int(min(rl.rlim_cur, UInt64(8192)))
+            if cur > 0 { limit = cur }
+        }
+        var count = 0
+        for fd in 0..<Int32(limit) {
+            if fcntl(fd, F_GETFD) != -1 {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// 启动时检测上次进程是否未走正常 `stopTunnel`（疑似崩溃/SIGKILL/Jetsam），并写入本次运行标记。
+    static func checkAndMarkProcessStart() -> String? {
+        guard let dir = containerURL?.appendingPathComponent("data", isDirectory: true) else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let markerURL = dir.appendingPathComponent("flame-ne-running.pid")
+        var previousDirty: String?
+        if let existing = try? String(contentsOf: markerURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            previousDirty = "上次扩展未正常 stopTunnel（疑似崩溃/SIGKILL/Jetsam），残留标记：\(existing)"
+        }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let current = "pid=\(processID) startedAt=\(stamp)\n"
+        try? current.write(to: markerURL, atomically: true, encoding: .utf8)
+        return previousDirty
+    }
+
+    /// 正常 `stopTunnel` 完成前清除运行标记，下次启动据此判断是否异常退出。
+    static func markCleanShutdown() {
+        guard let url = containerURL?
+            .appendingPathComponent("data", isDirectory: true)
+            .appendingPathComponent("flame-ne-running.pid") else {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     /// 只允许在 `queue` 上调用。
     private static func flushLocked() {
         flushScheduled = false
@@ -202,7 +324,12 @@ enum Diag {
             wroteSinceSizeCheck = 0
             if let n = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int,
                n > maxLogSize {
-                try? fm.removeItem(atPath: path)
+                let backup = path + ".1"
+                _ = backup.withCString { b in
+                    path.withCString { p in
+                        rename(p, b)
+                    }
+                }
             }
         }
 
@@ -217,6 +344,134 @@ enum Diag {
         } else {
             try? data.write(to: URL(fileURLWithPath: path))
         }
+    }
+}
+
+/// Surge 风格低频状态变迁事件流（独立落盘于 `data/flame-events.jsonl`，1MB 滚 `.1`）。
+///
+/// 与高频调试日志隔离：仅记录启停、热更新、模式切换、策略组实际切换、网络变化/复位、
+/// DNS 熔断/恢复、配置告警、鉴权/MITM 降级与异常退出检测，确保排错关键事件永不被刷屏冲掉。
+enum EventLog {
+    private static let queue = DispatchQueue(label: "com.alick.flame.event.write", qos: .utility)
+    private static let maxFileSize = 1 * 1024 * 1024
+    private static let processID: Int32 = getpid()
+
+    private static let cachedPath: String? = {
+        guard let dir = Diag.containerURL?.appendingPathComponent("data", isDirectory: true) else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("flame-events.jsonl").path
+    }()
+
+    static func record(category: String, severity: String = "notify",
+                       title: String, detail: String = "") {
+        guard let path = cachedPath else { return }
+        let ts = Date().timeIntervalSince1970
+        let pid = Int(processID)
+        queue.async {
+            let payload: [String: Any] = [
+                "ts": ts,
+                "pid": pid,
+                "category": category,
+                "severity": severity,
+                "title": title,
+                "detail": detail,
+            ]
+            guard var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+                return
+            }
+            data.append(0x0A)
+            let fm = FileManager.default
+            if let size = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int,
+               size > maxFileSize {
+                let backup = path + ".1"
+                _ = backup.withCString { b in
+                    path.withCString { p in
+                        rename(p, b)
+                    }
+                }
+            }
+            if let h = FileHandle(forWritingAtPath: path) {
+                h.seekToEndOfFile()
+                h.write(data)
+                h.closeFile()
+            } else {
+                try? data.write(to: URL(fileURLWithPath: path))
+            }
+        }
+    }
+
+    static func flush() {
+        queue.sync {}
+    }
+}
+
+/// 按「协议 × 阶段」聚合的运行时异常计数器，导出到 `state.json["protocolErrors"]`。
+///
+/// 即使日志文件翻页，也能在诊断包里一眼看出具体哪个协议在哪个阶段（dial / first_byte_timeout /
+/// relay_read / relay_write / quic_close / h2_goaway / mux_error / udp_send 等）批量出缺陷。
+enum ProtocolErrorMetrics {
+    private struct ProtoBucket {
+        var total: Int = 0
+        var stages: [String: Int] = [:]
+        var lastError: String = ""
+        var lastStage: String = ""
+        var lastAt: Double = 0
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var buckets: [String: ProtoBucket] = [:]
+    private static let maxProtocols = 64
+    private static let maxStagesPerProtocol = 16
+
+    static func record(protocol proto: String, stage: String, error: String) {
+        let p = proto.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = p.isEmpty ? "unknown" : p
+        let s = stage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stageKey = s.isEmpty ? "other" : s
+        let truncatedError = error.count > 240 ? String(error.prefix(240)) + "…" : error
+        let now = Date().timeIntervalSince1970
+
+        lock.lock()
+        var bucket = buckets[key] ?? ProtoBucket()
+        if buckets[key] == nil, buckets.count >= maxProtocols {
+            lock.unlock()
+            return
+        }
+        bucket.total += 1
+        if bucket.stages[stageKey] != nil || bucket.stages.count < maxStagesPerProtocol {
+            bucket.stages[stageKey, default: 0] += 1
+        }
+        bucket.lastError = truncatedError
+        bucket.lastStage = stageKey
+        bucket.lastAt = now
+        buckets[key] = bucket
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        buckets.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    static func snapshot() -> [String: Any] {
+        lock.lock()
+        let copy = buckets
+        lock.unlock()
+        var out: [String: Any] = [:]
+        out.reserveCapacity(copy.count)
+        for (proto, b) in copy {
+            out[proto] = [
+                "total": b.total,
+                "stages": b.stages,
+                "lastStage": b.lastStage,
+                "lastError": b.lastError,
+                "lastAt": b.lastAt,
+            ]
+        }
+        return out
     }
 }
 

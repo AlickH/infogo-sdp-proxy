@@ -835,7 +835,7 @@ final class ComposerHistoryStore: ObservableObject {
 
     @Published private(set) var entries: [ComposerHistoryEntry] = []
 
-    private static let storageKey = "sdp.mitm.composer.history.v1"
+    private static let storageKey = "flame.mitm.composer.history.v1"
     private static let maxEntries = 50
     private static let maxBodyChars = 64 * 1024
 

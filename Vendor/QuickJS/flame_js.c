@@ -1,18 +1,18 @@
-#include "sdp_js.h"
+#include "flame_js.h"
 #include "quickjs.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-struct SDPJS {
+struct FlameJS {
     JSRuntime *rt;
     JSContext *ctx;
     double deadline;
     double timeLimit;
 };
 
-static double sdp_now(void) {
+static double flame_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
@@ -20,8 +20,8 @@ static double sdp_now(void) {
 
 static int sdp_interrupt(JSRuntime *rt, void *opaque) {
     (void)rt;
-    SDPJS *js = (SDPJS *)opaque;
-    return sdp_now() > js->deadline;
+    FlameJS *js = (FlameJS *)opaque;
+    return flame_now() > js->deadline;
 }
 
 static void sdp_set_error(char **error, const char *message) {
@@ -38,10 +38,10 @@ static char *sdp_exception_string(JSContext *ctx) {
     return out;
 }
 
-SDPJS *SDPJSCreate(const char *source, size_t memoryLimit,
+FlameJS *FlameJSCreate(const char *source, size_t memoryLimit,
                    double timeLimitSeconds, char **error) {
     if (!source) { sdp_set_error(error, "脚本为空"); return NULL; }
-    SDPJS *js = (SDPJS *)calloc(1, sizeof(SDPJS));
+    FlameJS *js = (FlameJS *)calloc(1, sizeof(FlameJS));
     if (!js) { sdp_set_error(error, "内存不足"); return NULL; }
     js->timeLimit = timeLimitSeconds > 0 ? timeLimitSeconds : 0.1;
     js->rt = JS_NewRuntime();
@@ -51,7 +51,7 @@ SDPJS *SDPJSCreate(const char *source, size_t memoryLimit,
     JS_SetInterruptHandler(js->rt, sdp_interrupt, js);
     js->ctx = JS_NewContext(js->rt);
     if (!js->ctx) { sdp_set_error(error, "JS_NewContext 失败"); JS_FreeRuntime(js->rt); free(js); return NULL; }
-    js->deadline = sdp_now() + js->timeLimit;
+    js->deadline = flame_now() + js->timeLimit;
     JSValue result = JS_Eval(js->ctx, source, strlen(source), "<sdp>",
                              JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(result)) {
@@ -59,17 +59,17 @@ SDPJS *SDPJSCreate(const char *source, size_t memoryLimit,
         sdp_set_error(error, message ? message : "脚本语法错误");
         free(message);
         JS_FreeValue(js->ctx, result);
-        SDPJSFree(js);
+        FlameJSFree(js);
         return NULL;
     }
     JS_FreeValue(js->ctx, result);
     return js;
 }
 
-char *SDPJSCallJSON(SDPJS *js, const char *function, const char *json,
+char *FlameJSCallJSON(FlameJS *js, const char *function, const char *json,
                     char **error) {
     if (!js || !function) { sdp_set_error(error, "脚本实例无效"); return NULL; }
-    js->deadline = sdp_now() + js->timeLimit;
+    js->deadline = flame_now() + js->timeLimit;
     JSValue arg = JS_ParseJSON(js->ctx, json ? json : "{}",
                                json ? strlen(json) : 2, "<ctx>");
     if (JS_IsException(arg)) {
@@ -127,11 +127,11 @@ char *SDPJSCallJSON(SDPJS *js, const char *function, const char *json,
     return out;
 }
 
-void SDPJSFree(SDPJS *js) {
+void FlameJSFree(FlameJS *js) {
     if (!js) { return; }
     if (js->ctx) { JS_FreeContext(js->ctx); }
     if (js->rt) { JS_FreeRuntime(js->rt); }
     free(js);
 }
 
-void SDPJSFreeString(char *s) { free(s); }
+void FlameJSFreeString(char *s) { free(s); }

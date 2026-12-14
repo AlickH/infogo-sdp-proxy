@@ -12,8 +12,10 @@ extension LocalProxyServer {
         let hosts: [String]
         if bindHost == "0.0.0.0" || bindHost == "::" {
             hosts = ["0.0.0.0", "::"]
+        } else if LocalProxySettings.isLoopbackHost(bindHost) {
+            hosts = ["127.0.0.1", "::1"]
         } else {
-            hosts = [bindHost]
+            hosts = [bindHost, "127.0.0.1"]
         }
         let allowsLAN = box.socksAllowsLAN
         var bound = false
@@ -43,11 +45,10 @@ extension LocalProxyServer {
                 self?.handleSocks5(conn)
             }
             listener.start(queue: .global())
-            lock.lock(); socksListener = listener; lock.unlock()
+            lock.lock(); socksListeners.append(listener); lock.unlock()
             Diag.log("proxy", "本地 SOCKS5 代理监听 \(host):\(box.socksPort)"
                      + (allowsLAN ? "（LAN）" : ""))
             bound = true
-            break
         }
         if !bound { Diag.log("proxy", "SOCKS5 没有可用的监听地址") }
     }
@@ -121,7 +122,8 @@ extension LocalProxyServer {
                     // UDP ASSOCIATE：请求里的地址是客户端预期源，允许 0.0.0.0:0。
                     _ = try await Self.readSocksTarget(client, atyp: req[3])
                     timeout.cancel()
-                    try await handleUDPAssociate(client)
+                    let localIP = Self.localIPv4Address(from: conn.currentPath?.localEndpoint) ?? "127.0.0.1"
+                    try await handleUDPAssociate(client, bindHost: localIP)
                     return
                 }
                 guard req[1] == 1 else {
@@ -157,6 +159,7 @@ extension LocalProxyServer {
                 }
                 let pb = try await readExactly(client, 2)
                 let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
+                timeout.cancel()
                 let inboundPort = settingsSnapshot().socksPort
                 let clientLocalAddr = Self.normalizedClientAddress(
                     from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
@@ -189,6 +192,8 @@ extension LocalProxyServer {
                                 inType: "SOCKS5",
                                 inPort: inboundPort,
                                 localAddress: clientLocalAddr)
+                            var handedOff = false
+                            defer { if !handedOff { meta.stream.cancel() } }
                             let remoteInfo = initialRemoteAndCountry(
                                 host: host, realIP: meta.realIP)
                             let reqID = RequestLog.shared.begin(
@@ -203,6 +208,7 @@ extension LocalProxyServer {
                             backfillRemoteInfoIfNeeded(
                                 reqID: reqID, host: host,
                                 needsResolve: remoteInfo.needsResolve)
+                            handedOff = true
                             await relay(FDByteStream(fd: bridge.fd), meta.stream)
                             RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
                                                      error: nil)
@@ -249,9 +255,9 @@ extension LocalProxyServer {
                     inPort: inboundPort,
                     localAddress: clientLocalAddr)
                 let upstream = meta.stream
+                var handedOff = false
+                defer { if !handedOff { upstream.cancel() } }
                 try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
-                // 握手完成，后面的 relay 不再受 10 秒头超时约束。
-                timeout.cancel()
                 Diag.log("proxy", "[SOCKS5] \(host):\(port)")
                 let socksEvents: [(String, String)] = [
                     ("Connection", "Handled by Local SOCKS5 Proxy (:\(inboundPort))"),
@@ -271,6 +277,7 @@ extension LocalProxyServer {
                     isLocalProxy: true)
                 backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                 let touchActivity = makeLANActivityToucher(ip: lanClientIP)
+                handedOff = true
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
@@ -331,6 +338,23 @@ extension LocalProxyServer {
         return (host, UInt16(pb[0]) << 8 | UInt16(pb[1]))
     }
 
+    private static func localIPv4Address(from endpoint: NWEndpoint?) -> String? {
+        guard case let .hostPort(host, _)? = endpoint else { return nil }
+        var text = "\(host)"
+        if let pct = text.firstIndex(of: "%") {
+            text = String(text[..<pct])
+        }
+        if text.lowercased().hasPrefix("::ffff:") {
+            text = String(text.dropFirst(7))
+        }
+        var addr = in_addr()
+        guard !text.isEmpty, text != "0.0.0.0",
+              text.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+            return nil
+        }
+        return text
+    }
+
     /// SOCKS5 UDP ASSOCIATE（RFC 1928 §7）。
     ///
     /// 客户端把 UDP 载荷按 `RSV(2) | FRAG(1) | ATYP(1) | ADDR | PORT(2) | DATA`
@@ -339,12 +363,20 @@ extension LocalProxyServer {
     ///
     /// 参数用 `ByteStream` 而不是 `SocketStream`：UDP 关联只依赖控制连接的
     /// 发送与 EOF，不依赖 Network.framework 的具体连接类型。
-    func handleUDPAssociate(_ client: ByteStream) async throws {
+    func handleUDPAssociate(_ client: ByteStream, bindHost: String = "127.0.0.1") async throws {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { throw LocalProxyError.badRequest }
+        var ipAddr = in_addr()
+        let resolvedHost: String
+        if bindHost.withCString({ inet_pton(AF_INET, $0, &ipAddr) }) == 1 {
+            resolvedHost = bindHost
+        } else {
+            inet_pton(AF_INET, "127.0.0.1", &ipAddr)
+            resolvedHost = "127.0.0.1"
+        }
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_addr = ipAddr
         addr.sin_port = 0
         guard bind(fd, withUnsafePointer(to: &addr) {
             UnsafeRawPointer($0).assumingMemoryBound(to: sockaddr.self)
@@ -361,14 +393,16 @@ extension LocalProxyServer {
             throw LocalProxyError.badRequest
         }
         let port = UInt16(bigEndian: bound.sin_port)
+        let octets = withUnsafeBytes(of: ipAddr.s_addr) { Array($0) }
         do {
-            try await client.send(Data([5, 0, 0, 1, 127, 0, 0, 1,
+            try await client.send(Data([5, 0, 0, 1,
+                                        octets[0], octets[1], octets[2], octets[3],
                                         UInt8(port >> 8), UInt8(port & 0xff)]))
         } catch {
             Darwin.close(fd)
             throw error
         }
-        Diag.log("proxy", "[SOCKS5] UDP ASSOCIATE 127.0.0.1:\(port)（客户端数据报"
+        Diag.log("proxy", "[SOCKS5] UDP ASSOCIATE \(resolvedHost):\(port)（客户端数据报"
                  + "按目标选出口：DIRECT 走物理网卡，回环目标走 lo0；域名在本地解析成 IP）")
         // fd 所有权交给关联对象：关联收尾时由它的接收线程关闭，避免控制连接
         // 这边关 fd 与 recvfrom 竞争。

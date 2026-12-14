@@ -24,7 +24,7 @@ import Network
 /// 证书指纹固定、证书名字覆盖、mTLS 客户端证书、realm-opts.proxy、
 /// 以及 realm 与端口跳跃同时配置。
 enum Hysteria2RealmLog {
-    private static let trace = ProcessInfo.processInfo.environment["SDP_HY2_REALM_TRACE"] == "1"
+    private static let trace = ProcessInfo.processInfo.environment["FLAME_HY2_REALM_TRACE"] == "1"
 
     static func log(_ message: String) {
         Diag.log("hysteria2", "realm \(message)")

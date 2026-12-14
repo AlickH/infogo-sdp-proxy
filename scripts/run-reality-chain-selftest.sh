@@ -384,7 +384,7 @@ run_e2e() { # label kind network port identity flow extra_args... -- sizes
     for size in $sizes; do
         local log="$D/reality-$label-$size.log"
         : > "$log"
-        env SDP_REALITY_LOG="$log" "$PROBE" e2e \
+        env FLAME_REALITY_LOG="$log" "$PROBE" e2e \
             --node-type "$kind" --node-port "$port" --identity "$identity" \
             --network "$network" --flow "$flow" ${extra[@]+"${extra[@]}"} \
             --size "$size" "${COMMON[@]}" \
@@ -414,7 +414,7 @@ EVIDENCE_LOG="$D/reality-evidence.log"
 : > "$EVIDENCE_LOG"
 SERVER_BEFORE=$(wc -l < "$D/mihomo-reality.log")
 SERVER_FALLBACK_BEFORE=$(grep -c "forwarded SNI" "$D/mihomo-reality.log" || true)
-env SDP_REALITY_LOG="$EVIDENCE_LOG" "$PROBE" e2e \
+env FLAME_REALITY_LOG="$EVIDENCE_LOG" "$PROBE" e2e \
     --node-type vless --node-port "$VLESS_TCP_PORT" --identity "$UUID" \
     --network tcp --flow "" --size 1200 "${COMMON[@]}" \
     || fail "认证证据用例回显失败"
@@ -456,7 +456,7 @@ echo "    [REALITY 认证证据] 服务端：X25519 + handshake err=<nil> + 已�
 # ── 5) 负向：错误 public-key / 错误 short-id（含 dest 回落证据）──────
 info "5) 负向：错误 public-key / 错误 short-id 必须「REALITY 认证失败」并回落 dest"
 NEG_BEFORE=$(grep -c "forwarded SNI" "$D/mihomo-reality.log" || true)
-env SDP_REALITY_LOG="$D/reality-wrong-key.log" "$PROBE" expect-fail \
+env FLAME_REALITY_LOG="$D/reality-wrong-key.log" "$PROBE" expect-fail \
     --node-type vless --node-port "$VLESS_TCP_PORT" --identity "$UUID" \
     --network tcp --expect "REALITY 认证失败" --size 64 \
     "${COMMON[@]}" --reality-pubkey "$WRONG_PUBLIC_KEY" \
@@ -465,7 +465,7 @@ NEG_AFTER=$(grep -c "forwarded SNI" "$D/mihomo-reality.log" || true)
 [ "$NEG_AFTER" -gt "$NEG_BEFORE" ] || fail "错误 public-key 时服务端没有回落 dest（认证证据链不完整）"
 echo "    [REALITY 回落证据] 错误 public-key → 服务端 forwarded SNI $NEG_BEFORE → $NEG_AFTER 条"
 NEG_SHORT_BEFORE=$(grep -c "forwarded SNI" "$D/mihomo-reality.log" || true)
-env SDP_REALITY_LOG="$D/reality-wrong-shortid.log" "$PROBE" expect-fail \
+env FLAME_REALITY_LOG="$D/reality-wrong-shortid.log" "$PROBE" expect-fail \
     --node-type vless --node-port "$VLESS_TCP_PORT" --identity "$UUID" \
     --network tcp --expect "REALITY 认证失败" --size 64 \
     "${COMMON[@]}" --reality-shortid "0011223344556677" \
@@ -516,7 +516,7 @@ info "8) 无链式默认路径：不配 dialer-proxy 的 REALITY 节点仍直连
 DIRECT_BEFORE=$(front_forward_count "$VLESS_TCP_PORT")
 DIRECT_LOG="$D/reality-direct.log"
 : > "$DIRECT_LOG"
-env SDP_REALITY_LOG="$DIRECT_LOG" "$PROBE" direct \
+env FLAME_REALITY_LOG="$DIRECT_LOG" "$PROBE" direct \
     --node-type vless --node-port "$VLESS_TCP_PORT" --identity "$UUID" \
     --network tcp --size 8192 "${COMMON[@]}" \
     || fail "无链式 REALITY 默认路径直连失败"

@@ -9,11 +9,56 @@ import Network
 /// **fd 的所有权**：构造时移交，由本对象关闭。调用方不要「dup 之后立刻 close
 /// 原 fd」——`handleSocks` 是异步拨号的，它返回时拨号还没完成，那样做会在
 /// 拨号回调里拿到一个已经回收的 fd 号（然后关掉别的连接的 socket）。
+/// 保证 `Darwin.close(fd)` 只在所有关联的 `DispatchSource` 完成 `setCancelHandler` 后执行，
+/// 避免 libdispatch 异步 `EV_DELETE` 与新复用 FD 竞态导致 kqueue 错删或读写错 socket。
+private final class FDCloseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let fd: Int32
+    private var activeSources = 0
+    private var closing = false
+    private var closed = false
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func addSource() {
+        lock.lock()
+        activeSources += 1
+        lock.unlock()
+    }
+
+    func sourceCancelled() {
+        lock.lock()
+        activeSources = max(0, activeSources - 1)
+        let shouldClose = closing && activeSources == 0 && !closed
+        if shouldClose { closed = true }
+        lock.unlock()
+        if shouldClose {
+            Darwin.close(fd)
+        }
+    }
+
+    func markClosing(on queue: DispatchQueue) {
+        lock.lock()
+        closing = true
+        let shouldCloseNow = (activeSources == 0 && !closed)
+        if shouldCloseNow { closed = true }
+        lock.unlock()
+        if shouldCloseNow {
+            let fdToClose = fd
+            queue.async { Darwin.close(fdToClose) }
+        }
+    }
+}
+
 final class NativeRelay: @unchecked Sendable {
     private let fd: Int32
+    private let fdGate: FDCloseGate
     private let stream: ProxyStream
     private let queue: DispatchQueue
     private let callbacks: CallbackDispatcher
+    private var initialBytes: Data
 
     private var readSource: DispatchSourceRead?
     private var readSourceActive = false
@@ -97,6 +142,24 @@ final class NativeRelay: @unchecked Sendable {
     /// 连接结束（无论正常关闭还是失败）时回调一次。
     /// 调用方据此把「进行中」改成「已结束」并补上流量。
     var onFinish: ((_ down: UInt64, _ up: UInt64) -> Void)?
+    /// 仅在发生异常错误导致关闭时回调一次（正常 EOF 关闭不触发），用于暴露协议中继期缺陷。
+    var onErrorClose: ((_ stage: String, _ error: String, _ down: UInt64, _ up: UInt64) -> Void)?
+    /// 首个触发异常关闭的阶段与错误描述。
+    private var _terminalFailure: (stage: String, error: String)?
+
+    var terminalFailure: (stage: String, error: String)? {
+        activityLock.lock(); defer { activityLock.unlock() }
+        return _terminalFailure
+    }
+
+    private func recordFailure(stage: String, error: Error) {
+        let text = error.localizedDescription
+        activityLock.lock()
+        if _terminalFailure == nil {
+            _terminalFailure = (stage: stage, error: text)
+        }
+        activityLock.unlock()
+    }
     /// 流量进度回调。连接存活期间周期性上报，界面能实时看到占用。
     /// 与 `onFinish` 分开：前者可多次触发，后者只在结束时触发一次。
     var onTraffic: ((_ down: UInt64, _ up: UInt64) -> Void)?
@@ -106,24 +169,29 @@ final class NativeRelay: @unchecked Sendable {
     /// 在途 send 的字节上限（≈ 高延迟链路的一个 BDP，内存有界）
     private static let maxInFlight = 384 * 1024
     /// 每次读写 / receive 的块大小
-    /// 单次读/转发块大小。默认 64 KiB；SDP_RELAY_CHUNK 可覆盖（4 KiB–256 KiB），
+    /// 单次读/转发块大小。默认 64 KiB；FLAME_RELAY_CHUNK 可覆盖（4 KiB–256 KiB），
     /// 供 P1-4.3 在 1024 并发下对比内存与 CPU 时做 A/B，不改变默认行为。
     private static let chunk: Int = {
         let fallback = 64 * 1024
-        guard let raw = Foundation.ProcessInfo.processInfo.environment["SDP_RELAY_CHUNK"],
+        guard let raw = Foundation.ProcessInfo.processInfo.environment["FLAME_RELAY_CHUNK"],
               let value = Int(raw) else { return fallback }
         return max(4 * 1024, min(value, 256 * 1024))
     }()
 
-    private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk - 32)
+    /// 懒分配读缓冲：首次读 fd 时才分配，避免空闲连接各常驻 64 KiB 堆内存。
+    private var readBuf: [UInt8] = []
+    private static let readBufCapacity = NativeRelay.chunk - 32
 
     init(fd: Int32, stream: ProxyStream, queue: DispatchQueue,
          isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
-         targetHost: String = "", targetPort: UInt16 = 0, ruleSource: String? = nil) {
+         targetHost: String = "", targetPort: UInt16 = 0, ruleSource: String? = nil,
+         initialBytes: Data = Data()) {
         self.fd = fd
+        self.fdGate = FDCloseGate(fd: fd)
         self.stream = stream
         self.queue = queue
         self.callbacks = CallbackDispatcher(queue: queue)
+        self.initialBytes = initialBytes
         self.isProxy = isProxy
         self.groupName = groupName
         self.policyName = policyName
@@ -140,10 +208,12 @@ final class NativeRelay: @unchecked Sendable {
         return Double(elapsed) / 1_000_000_000.0
     }
 
-    private func touchActivity() {
+    private func touchActivity(addUp: UInt64 = 0, addDown: UInt64 = 0) {
         let now = DispatchTime.now().uptimeNanoseconds
         activityLock.lock()
         lastActivityNs = now
+        if addUp > 0 { bytesUp &+= addUp }
+        if addDown > 0 { bytesDown &+= addDown }
         activityLock.unlock()
     }
 
@@ -152,27 +222,49 @@ final class NativeRelay: @unchecked Sendable {
     }
 
     func start() {
-        // 非阻塞，读写都靠事件驱动
-        let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-        // hev 侧是回环 TCP：下行小包若撞上 Nagle + 延迟 ACK，会周期性卡 40ms
-        var one: Int32 = 1
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one,
-                   socklen_t(MemoryLayout<Int32>.size))
+        callbacks.run { [weak self] in
+            guard let self, !self.closed else { return }
+            // 非阻塞，读写都靠事件驱动
+            let flags = fcntl(self.fd, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(self.fd, F_SETFL, flags | O_NONBLOCK) }
+            // hev 侧是回环 TCP：下行小包若撞上 Nagle + 延迟 ACK，会周期性卡 40ms
+            var one: Int32 = 1
+            setsockopt(self.fd, IPPROTO_TCP, TCP_NODELAY, &one,
+                       socklen_t(MemoryLayout<Int32>.size))
 
-        let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        rs.setEventHandler { [weak self] in self?.pumpFDToConn() }
-        readSource = rs
-        readSourceActive = true
-        rs.resume()
+            // 预置嗅探字节先入队发送，再启动 fd 读事件，严格保序并计入 bytesUp / inFlightBytes。
+            if !self.initialBytes.isEmpty {
+                let pre = self.initialBytes
+                self.initialBytes = Data()
+                self.touchActivity(addUp: UInt64(pre.count))
+                if !self.firstPayloadSeen {
+                    self.firstPayloadSeen = true
+                    self.onFirstPayload?(Data(pre.prefix(2048)))
+                    self.armNoDataTimerIfNeeded()
+                }
+                self.onClientPayload?(pre)
+                self.reportTraffic()
+                self.sendPayloadToConn(pre)
+            }
 
-        // 连接层自己的失败（没有 pending receive 时也要能收到）
-        stream.onFailure = { [weak self] _ in
-            self?.queue.async { self?.close() }
+            let rs = DispatchSource.makeReadSource(fileDescriptor: self.fd, queue: self.queue)
+            let gate = self.fdGate
+            gate.addSource()
+            rs.setEventHandler { [weak self] in self?.pumpFDToConn() }
+            rs.setCancelHandler { gate.sourceCancelled() }
+            self.readSource = rs
+            self.readSourceActive = true
+            rs.resume()
+
+            // 连接层自己的失败（没有 pending receive 时也要能收到）
+            self.stream.onFailure = { [weak self] err in
+                self?.queue.async {
+                    self?.recordFailure(stage: "upstream_failure", error: err)
+                    self?.close()
+                }
+            }
+            self.receive()
         }
-        // 拨号器约定回调在传入的 queue 上，正常会在本队列同步进入；
-        // 这里用快速路径兜住例外，receive 的串行化假设不依赖调用方。
-        callbacks.run { self.receive() }
     }
 
     private var toConnAvailable: Int { toConn.count - toConnOffset }
@@ -268,11 +360,13 @@ final class NativeRelay: @unchecked Sendable {
     private func pumpFDToConnBody() {
         guard !closed else { return }
         if !fdEOF {
+            if readBuf.count < Self.readBufCapacity {
+                readBuf = [UInt8](repeating: 0, count: Self.readBufCapacity)
+            }
             while toConnAvailable < Self.highWatermark {
                 let n = readBuf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                 if n > 0 {
-                    touchActivity()
-                    bytesUp &+= UInt64(n)
+                    touchActivity(addUp: UInt64(n))
                     if !firstPayloadSeen {
                         firstPayloadSeen = true
                         let head = readBuf.withUnsafeBytes { raw in
@@ -308,6 +402,8 @@ final class NativeRelay: @unchecked Sendable {
                     cancelReadSource()
                     armHalfCloseTimerIfNeeded()
                     break
+                } else if errno == EINTR {
+                    continue
                 } else if errno == EAGAIN || errno == EWOULDBLOCK {
                     break
                 } else {
@@ -364,13 +460,14 @@ final class NativeRelay: @unchecked Sendable {
 
     private func handleSent(length n: Int, error err: Error?) {
         inFlightBytes -= n
-        if err != nil {
+        if let err {
+            recordFailure(stage: "upstream_write", error: err)
             close()
             return
         }
-        // 先把积压排进上游，再根据水位决定是否恢复 readSource 并继续泵 fd。
+        // 先把积压排进上游，仅在 readSource 曾被背压挂起时才恢复并主动拉取，避免每次发送完成空跑 EAGAIN read。
         flushToConn()
-        if !closed && !fdEOF && toConnAvailable < Self.highWatermark / 2 {
+        if !closed && !fdEOF && !readSourceActive && toConnAvailable < Self.highWatermark / 2 {
             resumeReadSource()
             pumpFDToConn()
         }
@@ -442,13 +539,13 @@ final class NativeRelay: @unchecked Sendable {
 
     private func handleReceived(_ data: Data?, isDone: Bool, error err: Error?) {
         guard !closed else { return }
-        if err != nil {
+        if let err {
+            recordFailure(stage: "upstream_read", error: err)
             close()
             return
         }
         if let data, !data.isEmpty {
-            touchActivity()
-            bytesDown &+= UInt64(data.count)
+            touchActivity(addDown: UInt64(data.count))
             if !firstByteReported {
                 firstByteReported = true
                 cancelNoDataTimer()
@@ -458,10 +555,13 @@ final class NativeRelay: @unchecked Sendable {
             reportTraffic()
             if toFDAvailable == 0 {
                 // 直通快路径：无积压时直接 write(fd)，只有未写完的尾部才落入 toFD，省掉 95%+ 的下行拷贝。
-                let written = data.withUnsafeBytes { ptr -> Int in
-                    guard let base = ptr.baseAddress else { return -1 }
-                    return write(fd, base, data.count)
-                }
+                var written = -1
+                repeat {
+                    written = data.withUnsafeBytes { ptr -> Int in
+                        guard let base = ptr.baseAddress else { return -1 }
+                        return write(fd, base, data.count)
+                    }
+                } while written < 0 && errno == EINTR
                 if written == data.count {
                     // 全部一次写完，零拷贝
                 } else if written > 0 {
@@ -515,6 +615,8 @@ final class NativeRelay: @unchecked Sendable {
                     toFD = Data(toFD[(toFD.startIndex + toFDOffset)...])
                     toFDOffset = 0
                 }
+            } else if n < 0 && errno == EINTR {
+                continue
             } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                 enableWriteSource()
                 return
@@ -553,8 +655,13 @@ final class NativeRelay: @unchecked Sendable {
         // Darwin libdispatch 的 cancel 是异步 EV_DELETE，立刻对同一 fd 重建新 source 会被旧
         // EV_DELETE 误删 kqueue EVFILT_WRITE 注册，导致高速下载写满缓冲区后永久卡死。
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+        let gate = fdGate
+        gate.addSource()
         ws.setEventHandler { [weak self] in
             self?.pumpConnToFD()
+        }
+        ws.setCancelHandler {
+            gate.sourceCancelled()
         }
         writeSource = ws
         writeSourceActive = true
@@ -598,14 +705,18 @@ final class NativeRelay: @unchecked Sendable {
             if let p = r.policyName, !p.isEmpty { chains.append(p) }
             if let g = r.groupName, !g.isEmpty, g != r.policyName { chains.append(g) }
             if chains.isEmpty { chains.append(r.isProxy ? "PROXY" : "DIRECT") }
+            r.activityLock.lock()
+            let up = r.bytesUp
+            let down = r.bytesDown
+            r.activityLock.unlock()
             return ActiveSnapshot(
                 id: r.id.uuidString,
                 host: r.targetHost,
                 port: r.targetPort,
                 rule: r.ruleSource ?? "",
                 chains: chains,
-                upload: r.bytesUp,
-                download: r.bytesDown,
+                upload: up,
+                download: down,
                 startedAt: r.startedAt
             )
         }
@@ -775,6 +886,11 @@ final class NativeRelay: @unchecked Sendable {
         readBuf.removeAll(keepingCapacity: false)
         publishPendingTraffic()
         let down = bytesDown, up = bytesUp
+        let errCB = onErrorClose
+        onErrorClose = nil
+        if let fail = terminalFailure {
+            errCB?(fail.stage, fail.error, down, up)
+        }
         if let cb = onFinish {
             onFinish = nil
             cb(down, up)
@@ -790,9 +906,8 @@ final class NativeRelay: @unchecked Sendable {
             ws.cancel()
         }
         stream.cancel()
-        // 事件处理一律早退（closed 已置位），这里延后到队列尾部关闭 fd，
-        // 避免把已经排队的事件处理器正在用的 fd 号提前回收。
-        queue.async { Darwin.close(self.fd) }
+        // 等所有 DispatchSource 的 cancelHandler 完成后再关闭 fd，避免异步 EV_DELETE 误删复用的 FD。
+        fdGate.markClosing(on: queue)
     }
 }
 
@@ -814,7 +929,7 @@ final class InternalSocksHandshake: @unchecked Sendable {
     }
 
     static let sharedConcurrentQueue = DispatchQueue(
-        label: "com.alick.sdp.proxy.socks-handshake",
+        label: "com.alick.flame.proxy.socks-handshake",
         qos: .userInitiated,
         attributes: .concurrent
     )
@@ -845,7 +960,7 @@ final class InternalSocksHandshake: @unchecked Sendable {
         self.socksUser = socksUser
         self.socksPass = socksPass
         self.timeout = timeout
-        self.queue = DispatchQueue(label: "com.alick.sdp.proxy.socks-hs.\(fd)",
+        self.queue = DispatchQueue(label: "com.alick.flame.proxy.socks-hs.\(fd)",
                                    target: Self.sharedConcurrentQueue)
         self.onResult = onResult
     }
@@ -1022,28 +1137,39 @@ final class InternalSocksHandshake: @unchecked Sendable {
         }
     }
 
-    private func cleanupSources() {
-        readSource?.cancel()
-        readSource = nil
+    private func cleanupSources(afterCancel: @escaping @Sendable () -> Void) {
         Self.activeLock.lock()
         Self.active.removeValue(forKey: ObjectIdentifier(self))
         Self.activeLock.unlock()
+        if let rs = readSource {
+            readSource = nil
+            rs.setCancelHandler {
+                afterCancel()
+            }
+            rs.cancel()
+        } else {
+            afterCancel()
+        }
     }
 
     private func succeed(host: String, port: UInt16) {
         guard !finished else { return }
         finished = true
-        cleanupSources()
-        onResult(.success((host: host, port: port)))
+        let cb = onResult
+        cleanupSources {
+            cb(.success((host: host, port: port)))
+        }
     }
 
     private func fail(_ error: Error) {
         guard !finished else { return }
         finished = true
-        cleanupSources()
         let fdToClose = fd
-        queue.async { Darwin.close(fdToClose) }
-        onResult(.failure(error))
+        let cb = onResult
+        cleanupSources {
+            Darwin.close(fdToClose)
+            cb(.failure(error))
+        }
     }
 }
 

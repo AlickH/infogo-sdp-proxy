@@ -362,6 +362,20 @@ final class RequestLog: @unchecked Sendable {
     private var jsonCache: [UUID: CachedJSON] = [:]
     /// 最近被拒绝的目标 → 时间，用于合并同一目标的重复拒绝记录。
     private var rejectDedupe: [String: Date] = [:]
+    /// 最近失败连接独立环形缓冲（不被正常流量冲刷，供诊断包与诊断面板排查协议/节点缺陷）。
+    private struct FailureRecord {
+        let ts: Double
+        let target: String
+        let policy: String
+        let proto: String
+        let kind: String
+        let bytesIn: UInt64
+        let bytesOut: UInt64
+        let error: String
+    }
+    private static let maxRecentFailures = 100
+    private var recentFailures: [FailureRecord] = []
+
     private var capacity: Int = RequestLog.defaultLimit
     private var ring: [Entry?] = Array(repeating: nil, count: RequestLog.defaultLimit)
     private var ringHead = 0      // 下一个写入槽位（满载时即最旧槽位）
@@ -669,6 +683,20 @@ final class RequestLog: @unchecked Sendable {
             ring[i]?.error = error
             if let error, !error.isEmpty {
                 appendEventLocked(i, category: "Error", message: "Connection failed: \(error)")
+                let rec = FailureRecord(
+                    ts: Date().timeIntervalSince1970,
+                    target: "\(entry.host):\(entry.port)",
+                    policy: entry.policy ?? entry.kind,
+                    proto: entry.proto ?? "-",
+                    kind: entry.kind,
+                    bytesIn: bytesIn,
+                    bytesOut: bytesOut,
+                    error: error.count > 240 ? String(error.prefix(240)) + "…" : error
+                )
+                recentFailures.append(rec)
+                if recentFailures.count > Self.maxRecentFailures {
+                    recentFailures.removeFirst(recentFailures.count - Self.maxRecentFailures)
+                }
             } else {
                 appendEventLocked(i, category: "Finish",
                                   message: "Connection completed (↑ \(Self.formatBytes(bytesOut)) · ↓ \(Self.formatBytes(bytesIn)))")
@@ -696,6 +724,25 @@ final class RequestLog: @unchecked Sendable {
         let mb = kb / 1024.0
         if mb < 1024 { return String(format: "%.1f MB", mb) }
         return String(format: "%.2f GB", mb / 1024.0)
+    }
+
+    /// 最近失败连接快照（按时间倒序，最新在前），供 `state.json["recentFailures"]` 导出。
+    func recentFailuresSnapshot(limit: Int = 40) -> [[String: Any]] {
+        lock.lock()
+        let items = Array(recentFailures.suffix(max(1, limit)).reversed())
+        lock.unlock()
+        return items.map { rec in
+            [
+                "ts": rec.ts,
+                "target": rec.target,
+                "policy": rec.policy,
+                "protocol": rec.proto,
+                "kind": rec.kind,
+                "bytesIn": rec.bytesIn,
+                "bytesOut": rec.bytesOut,
+                "error": rec.error,
+            ]
+        }
     }
 
     /// 按需读取单条连接的详细事件时间线（不放进 1Hz liveSnapshot，避免轮询膨胀）。
@@ -790,6 +837,13 @@ final class RequestLog: @unchecked Sendable {
         pushLock.lock()
         findProcessMode = valid
         pushLock.unlock()
+    }
+
+    static var isFindProcessEnabled: Bool {
+        pushLock.lock()
+        let mode = findProcessMode
+        pushLock.unlock()
+        return mode != "off"
     }
 
     static func pushSourcePort(_ port: UInt16) {
@@ -972,7 +1026,7 @@ enum HelperProcessLookup {
     nonisolated(unsafe) static var helperPortOverride: UInt16?
     nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
     /// 异步查询队列：HTTP 拉取与 JSON 解码都放在这里，pump 线程只读缓存。
-    private static let lookupQueue = DispatchQueue(label: "com.alick.sdp.process-lookup", qos: .utility)
+    private static let lookupQueue = DispatchQueue(label: "com.alick.flame.process-lookup", qos: .utility)
     private typealias ProcessWaiter = @Sendable (ProcessInfo?) -> Void
     /// 同一源端口的并发查询合并，避免连接风暴时重复拉全表。
     nonisolated(unsafe) private static var portWaiters: [UInt16: [ProcessWaiter]] = [:]
@@ -982,7 +1036,7 @@ enum HelperProcessLookup {
 
     /// 同步只读缓存：pump 热路径用。未命中、缓存过期或 helper 离线都返回 nil，不做任何 IO。
     static func cached(sourcePort: UInt16) -> ProcessInfo? {
-        guard sourcePort > 0 else { return nil }
+        guard sourcePort > 0, RequestLog.isFindProcessEnabled else { return nil }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let hit = cache[sourcePort], nowNs &- hit.updatedAtNs < entryTTLNs else { return nil }
@@ -991,11 +1045,12 @@ enum HelperProcessLookup {
     }
 
     /// PROCESS 查询是否走异步挂起路径。默认开启；设置环境变量
-    /// `SDP_PROCESS_LOOKUP=sync` 可回退到原来的同步查询（仅用于对照排查）。
-    static let usesAsyncLookup: Bool = Foundation.ProcessInfo.processInfo.environment["SDP_PROCESS_LOOKUP"] != "sync"
+    /// `FLAME_PROCESS_LOOKUP=sync` 可回退到原来的同步查询（仅用于对照排查）。
+    static let usesAsyncLookup: Bool = Foundation.ProcessInfo.processInfo.environment["FLAME_PROCESS_LOOKUP"] != "sync"
 
     /// helper 当前是否可达（离线退避期内返回 false）。pump 据此决定是否值得挂起首包。
     static var helperAvailable: Bool {
+        guard RequestLog.isFindProcessEnabled else { return false }
         lock.lock(); defer { lock.unlock() }
         return DispatchTime.now().uptimeNanoseconds >= helperUnavailableUntilNs
     }
@@ -1004,7 +1059,7 @@ enum HelperProcessLookup {
     /// 同一端口的并发查询合并为一次拉取。
     static func request(sourcePort: UInt16,
                         completion: @escaping @Sendable (ProcessInfo?) -> Void) {
-        guard sourcePort > 0 else { completion(nil); return }
+        guard sourcePort > 0, RequestLog.isFindProcessEnabled else { completion(nil); return }
         PerfMetrics.bumpProcessRequest()
         if let hit = cached(sourcePort: sourcePort) {
             completion(hit)
@@ -1061,17 +1116,18 @@ enum HelperProcessLookup {
     /// 本地代理路由规划使用：helper 不可达时 `request` 立即回 nil，
     /// 正常命中通常在数十毫秒内返回，不阻塞数据面泵。
     static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? {
-        guard sourcePort > 0 else { return nil }
+        guard sourcePort > 0, RequestLog.isFindProcessEnabled else { return nil }
         if let hit = cached(sourcePort: sourcePort) { return hit }
         let box = LookupRaceBox()
         return await withCheckedContinuation { (continuation: CheckedContinuation<ProcessInfo?, Never>) in
             box.continuation = continuation
-            request(sourcePort: sourcePort) { info in
-                box.resume(with: info)
-            }
-            Task {
+            let timeoutTask = Task {
                 try? await Task.sleep(nanoseconds: UInt64(max(1, timeoutMilliseconds)) * 1_000_000)
                 box.resume(with: nil)
+            }
+            box.setTimeoutTask(timeoutTask)
+            request(sourcePort: sourcePort) { info in
+                box.resume(with: info)
             }
         }
     }
@@ -1079,7 +1135,19 @@ enum HelperProcessLookup {
     private final class LookupRaceBox: @unchecked Sendable {
         private let lock = NSLock()
         private var resumed = false
+        private var timeoutTask: Task<Void, Never>?
         var continuation: CheckedContinuation<ProcessInfo?, Never>?
+
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            lock.lock()
+            if resumed {
+                lock.unlock()
+                task.cancel()
+                return
+            }
+            timeoutTask = task
+            lock.unlock()
+        }
 
         func resume(with info: ProcessInfo?) {
             lock.lock()
@@ -1089,7 +1157,10 @@ enum HelperProcessLookup {
             }
             resumed = true
             self.continuation = nil
+            let task = timeoutTask
+            timeoutTask = nil
             lock.unlock()
+            task?.cancel()
             continuation.resume(returning: info)
         }
     }
@@ -1102,7 +1173,7 @@ enum HelperProcessLookup {
     }
 
     static func lookup(sourcePort: UInt16) -> ProcessInfo? {
-        guard sourcePort > 0 else { return nil }
+        guard sourcePort > 0, RequestLog.isFindProcessEnabled else { return nil }
         PerfMetrics.bumpProcessRequest()
         let nowNs = DispatchTime.now().uptimeNanoseconds
 
@@ -1221,12 +1292,18 @@ enum HelperProcessLookup {
             } else if errno == EINTR {
                 continue
             } else {
-                break
+                return nil
             }
         }
 
         let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
         guard let range = response.range(of: sep) else { return nil }
+        guard let head = String(data: response[..<range.lowerBound], encoding: .utf8),
+              let statusLine = head.components(separatedBy: "\r\n").first else { return nil }
+        let statusParts = statusLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard statusParts.count >= 2, statusParts[0].hasPrefix("HTTP/"), statusParts[1] == "200" else {
+            return nil
+        }
         return Data(response[range.upperBound...])
     }
     #else

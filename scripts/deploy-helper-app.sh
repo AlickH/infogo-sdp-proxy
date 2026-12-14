@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 xcodegen generate >/dev/null
 
 echo "==> 编译 FlameHelper.app (Release)"
-xcodebuild build -project SDP.xcodeproj -scheme FlameHelperApp \
+xcodebuild build -project Flame.xcodeproj -scheme FlameHelperApp \
     -configuration Release -derivedDataPath build/DerivedData \
     > /tmp/flame-helper-build.log 2>&1 \
     || { echo "编译失败，详见 /tmp/flame-helper-build.log" >&2; tail -20 /tmp/flame-helper-build.log >&2; exit 1; }

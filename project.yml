@@ -1,10 +1,10 @@
-# Xcode 工程定义（由 xcodegen 生成 SDP.xcodeproj）
-# 主 App: SDP (SwiftUI 菜单栏代理) + 1 个内嵌 NetworkExtension app extension (SDPNE)
+# Xcode 工程定义（由 xcodegen 生成 Flame.xcodeproj）
+# 主 App: Flame (SwiftUI 菜单栏代理) + 1 个内嵌 NetworkExtension app extension (FlameNE)
 #
 # 注意：各 target 的 Info.plist 一律「手写并由 INFOPLIST_FILE 指定」，
 # 刻意不使用 xcodegen 的 `info:` 块——它会重写 plist 文件，
 # 把 NetworkExtension 必需的 NSExtension / NEProviderClasses 键覆盖掉。
-name: SDP
+name: Flame
 options:
   bundleIdPrefix: com.alick.flame
   createIntermediateGroups: true
@@ -65,7 +65,7 @@ targets:
   # ---------------------------------------------------------------------------
   # 主 App
   # ---------------------------------------------------------------------------
-  SDP:
+  Flame:
     type: application
     platform: macOS
     sources:
@@ -115,7 +115,7 @@ targets:
       - path: "macapp/Core/RSA.swift"
       - path: "ne/Proxy/SDP/RuleStore.swift"
       - path: "macapp/RulesPane.swift"
-      - path: "macapp/SDPApp.swift"
+      - path: "macapp/FlameApp.swift"
       - path: "macapp/SettingsPane.swift"
       - path: "macapp/Core/NEStateStore.swift"
       - path: "macapp/Core/MITMCA.swift"
@@ -154,8 +154,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.flame
         PROVISIONING_PROFILE_SPECIFIER: "Flame Dev VM App"
         PRODUCT_NAME: Flame
-        INFOPLIST_FILE: assets/SDP-Info.plist
-        CODE_SIGN_ENTITLEMENTS: macapp/SDP.entitlements
+        INFOPLIST_FILE: assets/Flame-Info.plist
+        CODE_SIGN_ENTITLEMENTS: macapp/Flame.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_HARDENED_RUNTIME: "YES"
         OTHER_LDFLAGS:
@@ -195,7 +195,7 @@ targets:
           # 脚本在 App 签名之后才跑，新增文件后必须重新封住外层 bundle。
           codesign --force --timestamp=none --options runtime \
             --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
-            --entitlements "$SRCROOT/macapp/SDP.entitlements" \
+            --entitlements "$SRCROOT/macapp/Flame.entitlements" \
             "$TARGET_BUILD_DIR/$WRAPPER_NAME"
 
     # 合并后只有一个 tunnel provider：三个功能由 providerConfiguration["features"] 控制。
@@ -469,7 +469,7 @@ targets:
       - path: "Vendor/QuickJS/libunicode.c"
       - path: "Vendor/QuickJS/cutils.c"
       - path: "Vendor/QuickJS/xsum.c"
-      - path: "Vendor/QuickJS/sdp_js.c"
+      - path: "Vendor/QuickJS/flame_js.c"
       - path: "ne/MITM/MITMConfig.swift"
       - path: "ne/MITM/MITMTLSServer.h"
       - path: "ne/Capture/CaptureConfig.swift"

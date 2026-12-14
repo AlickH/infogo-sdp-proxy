@@ -158,7 +158,7 @@ enum PolicyGroupResolver {
             if let notFail = members.first(where: { isNotFailing($0) }) { return notFail }
             return members.first
         case "persistent":
-            let persistedKey = "sdp.merged.persistent." + group.name.lowercased()
+            let persistedKey = "flame.merged.persistent." + group.name.lowercased()
             if let saved = sharedDefaults?.string(forKey: persistedKey),
                members.contains(saved), isNotFailing(saved) {
                 return saved
@@ -316,7 +316,7 @@ struct PolicyCardColorOption: Identifiable {
 @MainActor
 final class PolicyCardAppearanceStore: ObservableObject {
     static let shared = PolicyCardAppearanceStore()
-    private static let storageKey = "sdp.policy.cardAppearance"
+    private static let storageKey = "flame.policy.cardAppearance"
 
     @Published private(set) var items: [String: PolicyCardAppearance] = [:]
 

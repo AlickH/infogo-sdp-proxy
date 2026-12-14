@@ -604,7 +604,7 @@ final class WebSocketEarlyDataStream: ProxyStream, @unchecked Sendable {
 final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private let queue: DispatchQueue
-    private let work = DispatchQueue(label: "sdp.ws.stream")
+    private let work = DispatchQueue(label: "com.alick.flame.ws.stream")
 
     /// 未解析的帧字节与 O(1) 读游标（避免每帧 `removeFirst` 触发 O(N) memmove）
     private var raw: Data
@@ -1075,7 +1075,7 @@ final class HTTPUpgradeFastOpenStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private let options: WebSocketOptions
     private let queue: DispatchQueue
-    private let work = DispatchQueue(label: "sdp.httpupgrade.fastopen")
+    private let work = DispatchQueue(label: "com.alick.flame.httpupgrade.fastopen")
     private var requestSent = false
     private var responseValidated = false
     private var validatingResponse = false

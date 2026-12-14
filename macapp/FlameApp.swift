@@ -38,11 +38,11 @@ enum FlameEntryPoint {
 /// 不再通过 SwiftUI `WindowGroup` 间接桥接窗口。
 @MainActor
 enum FlameUIApp {
-    private static var strongDelegate: SDPAppDelegate?
+    private static var strongDelegate: FlameAppDelegate?
 
     static func run() {
         let app = NSApplication.shared
-        let delegate = SDPAppDelegate()
+        let delegate = FlameAppDelegate()
         strongDelegate = delegate
         app.delegate = delegate
         app.mainMenu = buildMainMenu()
@@ -214,20 +214,20 @@ final class AppModel: ObservableObject, @unchecked Sendable {
                 _ = await engine.beginLogin()
                 syncFromEngine()
             }
-            if ProcessInfo.processInfo.environment["SDP_NE_INSTALL"] == "1" {
+            if ProcessInfo.processInfo.environment["FLAME_NE_INSTALL"] == "1" {
                 ne.configureAndStart(config: buildNEConfig())
             }
-            if ProcessInfo.processInfo.environment["SDP_NE_AUTO"] == "1" {
+            if ProcessInfo.processInfo.environment["FLAME_NE_AUTO"] == "1" {
                 ne.configureAndStart(config: buildNEConfig())
             }
-            if ProcessInfo.processInfo.environment["SDP_TS_AUTO"] == "1" {
+            if ProcessInfo.processInfo.environment["FLAME_TS_AUTO"] == "1" {
                 ts.configureAndStart()
             }
         }
 
-        if ProcessInfo.processInfo.environment["SDP_RESET_VPN"] == "1" {
+        if ProcessInfo.processInfo.environment["FLAME_RESET_VPN"] == "1" {
             ne.removeConfigEntirely()
-        } else if ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1" {
+        } else if ProcessInfo.processInfo.environment["FLAME_NE_OFF"] == "1" {
             ne.disableAndRemoveConfig()
         } else {
             // 启动时只读加载 manager：restore() 内部走 loadAllFromPreferences，
@@ -274,7 +274,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// **必须持久化**：之前只是内存变量，App 每次重启都从 "" 开始，
     /// 于是「策略表变了」永远成立，启动后必然触发一次重连——表现就是
     /// 刚启动时 VPN 先断开再连上。
-    private static let lastNEConfigKeyKey = "sdp.neConfigKey"
+    private static let lastNEConfigKeyKey = "flame.neConfigKey"
     private var lastNEConfigKey: String {
         get { UserDefaults.standard.string(forKey: Self.lastNEConfigKeyKey) ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: Self.lastNEConfigKeyKey) }
@@ -309,7 +309,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         // 所以 configKey 不变、不会覆盖 NE 维护的表。
         let snapshotRules = engine.store.snapshot()
         let configKey = "\(snapshotRules.count)|\(snapshotRules.first?.pattern ?? "")"
-        let neDisabledByEnv = ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1"
+        let neDisabledByEnv = ProcessInfo.processInfo.environment["FLAME_NE_OFF"] == "1"
         if engine.state == "connected", !neDisabledByEnv, snapshotRules.count > 10, configKey != lastNEConfigKey,
            let sdpName = MergedTunnel.shared.proxyNames(ofType: "sdp").first {
             // 只有当前配置里显式声明了 `type == sdp` 节点时才下发策略表与运行时配置。
@@ -318,7 +318,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             // 策略表变化属于「运行时状态」，走 provider message 热更新，
             // **绝不写 NE 配置**——saveToPreferences 会让 NetworkExtension
             // 重建会话，表现就是 UI 一启动 VPN 就断开重连一次。
-            if ProcessInfo.processInfo.environment["SDP_NO_APPLY"] != "1" {
+            if ProcessInfo.processInfo.environment["FLAME_NO_APPLY"] != "1" {
                 MergedVPN.shared.applyConfigLive()
             }
         }
@@ -518,7 +518,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
 // MARK: - 应用退出清理
 
-final class SDPAppDelegate: NSObject, NSApplicationDelegate {
+final class FlameAppDelegate: NSObject, NSApplicationDelegate {
     private var uiLockFD: Int32?
     private var model: AppModel?
     private var mainWindowController: MainWindowController?
@@ -579,7 +579,7 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
             Unmanaged.passUnretained(self).toOpaque(),
             { _, _, _, _, _ in
                 Task { @MainActor in
-                    SDPAppDelegate.showInDock()
+                    FlameAppDelegate.showInDock()
                     NotificationCenter.default.post(name: .flameOpenSectionFromMenuBar, object: nil)
                 }
             },

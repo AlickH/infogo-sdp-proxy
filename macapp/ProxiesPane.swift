@@ -24,12 +24,14 @@ struct ProxiesPane: View {
     private let ts = AppModel.shared?.ts
     @State private var tailscaleIP: String? = ProxiesPane.extractTailscaleIP(AppModel.shared?.ts.selfIPs ?? [])
     @State private var easytierIPs: [String: String] = [:]
+    @State private var zerotierIPs: [String: String] = [:]
     @State private var sdpNeedsRelogin: Bool = ProxiesPane.computeSDPNeedsRelogin()
 
     /// 折叠态按「区块 + 协议档」分别记：只折叠 VPN 那一块，不该把标准代理
     /// 一起收起来。
     @State private var foldedSections: Set<String> = []
     @State private var sheet: Sheet?
+    @State private var blockedDelete: BlockedDelete?
     @State private var providerNodeCounts: [String: Int] = [:]
 
     private let minimumCardWidth: CGFloat = 210
@@ -71,17 +73,21 @@ struct ProxiesPane: View {
         .onReceive(MergedVPN.shared.$on.removeDuplicates()) { isOn in
             if isOn {
                 refreshEasyTierIPs()
+                refreshZeroTierIPs()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     refreshEasyTierIPs()
+                    refreshZeroTierIPs()
                 }
             } else {
                 if !easytierIPs.isEmpty { easytierIPs = [:] }
+                if !zerotierIPs.isEmpty { zerotierIPs = [:] }
             }
         }
         .onAppear {
             sdpNeedsRelogin = Self.computeSDPNeedsRelogin()
             refreshProviderNodeCounts()
             refreshEasyTierIPs()
+            refreshZeroTierIPs()
             if let ts {
                 tailscaleIP = Self.extractTailscaleIP(ts.selfIPs)
                 if store.mergedProxies.contains(where: {
@@ -95,10 +101,12 @@ struct ProxiesPane: View {
         .onChange(of: store.effective.proxies.count) { _, _ in
             refreshProviderNodeCounts()
             refreshEasyTierIPs()
+            refreshZeroTierIPs()
         }
         .onChange(of: store.activeID) { _, _ in
             refreshProviderNodeCounts()
             refreshEasyTierIPs()
+            refreshZeroTierIPs()
         }
         .sheet(item: $sheet) { sheet in
             switch sheet {
@@ -130,7 +138,22 @@ struct ProxiesPane: View {
                 }
             case .easytierPeers(let name):
                 EasyTierPeersSheet(proxyName: name)
+            case .zerotierPeers(let name):
+                ZeroTierPeersSheet(proxyName: name)
+            case .wireguardStatus(let name):
+                WireGuardStatusSheet(proxyName: name)
+            case .openvpnStatus(let name):
+                OpenVPNStatusSheet(proxyName: name)
             }
+        }
+        .alert("无法删除", isPresented: Binding(
+            get: { blockedDelete != nil },
+            set: { if !$0 { blockedDelete = nil } }
+        ), presenting: blockedDelete) { blocked in
+            Button("知道了", role: .cancel) { blockedDelete = nil }
+        } message: { blocked in
+            Text("「\(blocked.name)」仍被以下引用，删除会使引用失效，请先解除引用：\n"
+                 + blocked.references.joined(separator: "\n"))
         }
     }
 
@@ -231,6 +254,9 @@ struct ProxiesPane: View {
         let lowerType = p.type.lowercased()
         let isTS = lowerType == "tailscale" || lowerType == "ts"
         let isET = lowerType == "easytier" || lowerType == "et"
+        let isZT = lowerType == "zerotier" || lowerType == "zt"
+        let isWG = lowerType == "wireguard" || lowerType == "wg"
+        let isOV = lowerType == "openvpn" || lowerType == "ovpn"
         let isSDP = lowerType == "sdp"
         return MetricTileCard(
             icon: family.icon,
@@ -279,6 +305,42 @@ struct ProxiesPane: View {
                     }
                     .buttonStyle(.borderless)
                     .help("查看 EasyTier 网段节点与连接状态")
+                } else if isZT {
+                    Button {
+                        sheet = .zerotierPeers(p.name)
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("查看 ZeroTier 节点与连接状态")
+                } else if isWG {
+                    Button {
+                        sheet = .wireguardStatus(p.name)
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("查看 WireGuard 隧道与对端状态")
+                } else if isOV {
+                    Button {
+                        sheet = .openvpnStatus(p.name)
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("查看 OpenVPN 连接与加密状态")
                 } else {
                     TileDisclosureArrow()
                 }
@@ -294,6 +356,15 @@ struct ProxiesPane: View {
             }
             if isET {
                 Button("查看 EasyTier 节点…") { sheet = .easytierPeers(p.name) }
+            }
+            if isZT {
+                Button("查看 ZeroTier 节点…") { sheet = .zerotierPeers(p.name) }
+            }
+            if isWG {
+                Button("查看 WireGuard 状态…") { sheet = .wireguardStatus(p.name) }
+            }
+            if isOV {
+                Button("查看 OpenVPN 状态…") { sheet = .openvpnStatus(p.name) }
             }
             if isSDP {
                 Button("重新登录…") { sheet = .reloginSDP(p.name) }
@@ -370,9 +441,16 @@ struct ProxiesPane: View {
 
     private func deleteGroup(name: String, providerName: String?) {
         guard !store.activeIsSubscription else { return }
+        let blocking = store.profile.references(to: name)
+            .filter(\.blocksDeletion).map(\.location)
+        guard blocking.isEmpty else {
+            blockedDelete = BlockedDelete(name: name, references: blocking)
+            return
+        }
         var profile = store.profile
         let removed = profile.proxyGroups.first { $0.name == name }
         profile.proxyGroups.removeAll { $0.name == name }
+        profile.removeOutboundMembership(of: name)
         if let providerName {
             let stillReferenced = profile.proxyGroups.contains { $0.use.contains(providerName) }
             if !stillReferenced {
@@ -384,6 +462,7 @@ struct ProxiesPane: View {
             }
         }
         _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+        MergedTunnel.shared.clearSelectionReferences(to: name)
         MergedVPN.shared.applyConfigLive()
     }
 
@@ -400,6 +479,12 @@ struct ProxiesPane: View {
         }
     }
 
+    private struct BlockedDelete: Identifiable {
+        let name: String
+        let references: [String]
+        var id: String { name }
+    }
+
     /// 弹窗枚举：同时只会有一张打开。
     private enum Sheet: Identifiable {
         case editProxy(String)
@@ -410,6 +495,9 @@ struct ProxiesPane: View {
         case policyGroup(String)
         case tailnetPeers
         case easytierPeers(String)
+        case zerotierPeers(String)
+        case wireguardStatus(String)
+        case openvpnStatus(String)
 
         var id: String {
             switch self {
@@ -421,6 +509,9 @@ struct ProxiesPane: View {
             case .policyGroup(let name): return "policyGroup:\(name)"
             case .tailnetPeers: return "tailnetPeers"
             case .easytierPeers(let name): return "easytierPeers:\(name)"
+            case .zerotierPeers(let name): return "zerotierPeers:\(name)"
+            case .wireguardStatus(let name): return "wireguardStatus:\(name)"
+            case .openvpnStatus(let name): return "openvpnStatus:\(name)"
             }
         }
     }
@@ -549,6 +640,17 @@ struct ProxiesPane: View {
             if let endpoint = p.fields["endpoint"], !endpoint.isEmpty { return endpoint }
             return ""
         }
+        // ZeroTier 卡片左下角优先展示控制器下发的本机地址（运行时 assigned），
+        // 未拿到时退回配置里的网络 ID。
+        if lower == "zerotier" || lower == "zt" {
+            if let runtimeIP = zerotierIPs[p.name], !runtimeIP.isEmpty {
+                return runtimeIP
+            }
+            if let net = p.fields["network"] ?? p.fields["network-id"], !net.isEmpty {
+                return net
+            }
+            return ""
+        }
         // EasyTier 卡片左下角优先展示运行时分配的组网虚拟 IP（含 DHCP），
         // 隧道未连或未拿到时退回配置的 virtual-ipv4 / 网络名 / 首个对等节点。
         if lower == "easytier" || lower == "et" {
@@ -625,6 +727,31 @@ struct ProxiesPane: View {
         }
     }
 
+    private func refreshZeroTierIPs() {
+        let ztNames = store.mergedProxies
+            .filter {
+                let t = $0.type.lowercased()
+                return t == "zerotier" || t == "zt"
+            }
+            .map(\.name)
+        guard !ztNames.isEmpty else {
+            if !zerotierIPs.isEmpty { zerotierIPs = [:] }
+            return
+        }
+        for name in ztNames {
+            MergedTunnel.fetchZeroTierStatus(engineName: name) { data in
+                guard let data,
+                      let snap = ZeroTierStatusSnapshot.parse(data),
+                      let ip = snap.primaryIPv4, !ip.isEmpty else { return }
+                DispatchQueue.main.async {
+                    if zerotierIPs[name] != ip {
+                        zerotierIPs[name] = ip
+                    }
+                }
+            }
+        }
+    }
+
     /// 只能查看、不能在这里改的节点。
     ///
     /// 两种都不可编辑，但原因不同：
@@ -638,9 +765,17 @@ struct ProxiesPane: View {
         return store.isSubscriptionProxy(name)
     }
 
-    /// 删除节点。订阅节点删掉后会被下次订阅刷新重新拉回来，提示一下。
+    /// 删除节点。还有规则或前置链按名引用时不删，弹窗列明引用位置；
+    /// 仅代理组成员等列表引用时由 store 层在删除时一并摘除。
     private func deleteProxy(_ name: String) {
+        let blocking = store.profile.references(to: name)
+            .filter(\.blocksDeletion).map(\.location)
+        guard blocking.isEmpty else {
+            blockedDelete = BlockedDelete(name: name, references: blocking)
+            return
+        }
         store.removeProxy(name: name)
+        MergedTunnel.shared.clearSelectionReferences(to: name)
         MergedVPN.shared.applyConfigLive()
     }
 }
@@ -1842,10 +1977,17 @@ struct ProxyGroupEditSheet: View {
             let oldProviderKey = existingGroup?.use.first
                 ?? existingName.flatMap { profile.proxyProviders[$0] != nil ? $0 : nil }
             let providerKey = (oldProviderKey != nil && !isRenaming) ? oldProviderKey! : targetName
+            let existingProvider = oldProviderKey.flatMap { profile.proxyProviders[$0] }
+                ?? profile.proxyProviders[providerKey]
             if let oldProviderKey, oldProviderKey != providerKey {
                 profile.proxyProviders.removeValue(forKey: oldProviderKey)
+                for i in profile.proxyGroups.indices
+                where profile.proxyGroups[i].name != existingName {
+                    profile.proxyGroups[i].use = profile.proxyGroups[i].use.map {
+                        $0 == oldProviderKey ? providerKey : $0
+                    }
+                }
             }
-            let existingProvider = profile.proxyProviders[providerKey]
             profile.proxyProviders[providerKey] = Profile.ProxyProvider(
                 name: providerKey,
                 url: trimmedURL,
@@ -1875,8 +2017,14 @@ struct ProxyGroupEditSheet: View {
         } else {
             profile.proxyGroups.append(updated)
         }
+        if isRenaming, let existingName {
+            profile.renameOutboundReference(from: existingName, to: targetName)
+        }
 
         _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+        if isRenaming, let existingName {
+            MergedTunnel.shared.renameSelectionReference(from: existingName, to: targetName)
+        }
         MergedVPN.shared.applyConfigLive()
         if let refreshTarget {
             ProviderRefreshCoordinator.shared.refresh(refreshTarget, force: true, showToast: true)

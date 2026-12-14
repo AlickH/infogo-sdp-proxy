@@ -6,7 +6,7 @@ import Foundation
 /// 环境变量：
 ///   SQ_PHASE=seed|resume|both   seed 只写缓存；resume 只用缓存；both 同进程两轮
 ///   SQ_EXPECT_EARLY=accept|reject  resume 阶段断言服务端是否接受 0-RTT
-///   SDP_SHADOWQUIC_SESSION_DIR   session ticket 落盘目录（两次连接共享）
+///   FLAME_SHADOWQUIC_SESSION_DIR   session ticket 落盘目录（两次连接共享）
 ///
 /// 退出码：0 成功；1 参数/连接失败；2 断言/回显不一致；3 超时。
 @main

@@ -60,6 +60,24 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private var halfCloseTimer: DispatchWorkItem?
     private(set) var bytesUp: UInt64 = 0
     private(set) var bytesDown: UInt64 = 0
+    /// 首个触发异常关闭的阶段与错误描述（正常 EOF 关闭为 nil）。
+    private var _terminalFailure: (stage: String, error: String)?
+    /// 仅在发生异常关闭时于 `onFinish` 之前触发一次，用于暴露协议数据面错误。
+    var onErrorClose: ((_ stage: String, _ error: String, _ down: UInt64, _ up: UInt64) -> Void)?
+
+    var terminalFailure: (stage: String, error: String)? {
+        activityLock.lock(); defer { activityLock.unlock() }
+        return _terminalFailure
+    }
+
+    private func recordFailure(stage: String, error: Error) {
+        let text = error.localizedDescription
+        activityLock.lock()
+        if _terminalFailure == nil {
+            _terminalFailure = (stage: stage, error: text)
+        }
+        activityLock.unlock()
+    }
     /// 已经计入进程级累计的字节数与上次计入的 uptime，只在 relay 队列上读写。
     private var publishedBytesUp: UInt64 = 0
     private var publishedBytesDown: UInt64 = 0
@@ -91,11 +109,15 @@ final class ProxyStreamRelay: @unchecked Sendable {
             if let p = r.policyName, !p.isEmpty { chains.append(p) }
             if let g = r.groupName, !g.isEmpty, g != r.policyName { chains.append(g) }
             if chains.isEmpty { chains.append(r.isProxy ? "PROXY" : "DIRECT") }
+            r.activityLock.lock()
+            let up = r.bytesUp
+            let down = r.bytesDown
+            r.activityLock.unlock()
             return ActiveSnapshot(
                 id: r.id.uuidString,
                 chains: chains,
-                upload: r.bytesUp,
-                download: r.bytesDown,
+                upload: up,
+                download: down,
                 startedAt: r.startedAt
             )
         }
@@ -209,6 +231,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     onZeroReplyClose: (@Sendable () -> Void)? = nil,
                     onClientPayload: (@Sendable (Data) -> Void)? = nil,
                     onServerPayload: (@Sendable (Data) -> Void)? = nil,
+                    onErrorClose: (@Sendable (_ stage: String, _ error: String, _ down: UInt64, _ up: UInt64) -> Void)? = nil,
                     onFinish: (@Sendable (_ down: UInt64, _ up: UInt64) -> Void)? = nil) async {
         let relay = ProxyStreamRelay(
             a, b, isProxy: isProxy, groupName: groupName, policyName: policyName,
@@ -219,6 +242,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
             onClientPayload: onClientPayload,
             onServerPayload: onServerPayload,
             onFinish: onFinish)
+        relay.onErrorClose = onErrorClose
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let once = OnceFlag()
             relay.start {
@@ -261,18 +285,28 @@ final class ProxyStreamRelay: @unchecked Sendable {
         activityLock.lock()
         lastActivityNs = now
         activityLock.unlock()
-        Self.activeLock.lock()
-        Self.active[ObjectIdentifier(self)] = self
-        Self.activeLock.unlock()
         queue.async { [self] in
-            self.onComplete = onComplete
-            self.a.onFailure = { [weak self] _ in
-                guard let relay = self else { return }
-                relay.queue.async { relay.close() }
+            if self.closed {
+                onComplete()
+                return
             }
-            self.b.onFailure = { [weak self] _ in
+            self.onComplete = onComplete
+            Self.activeLock.lock()
+            Self.active[ObjectIdentifier(self)] = self
+            Self.activeLock.unlock()
+            self.a.onFailure = { [weak self] err in
                 guard let relay = self else { return }
-                relay.queue.async { relay.close() }
+                relay.queue.async {
+                    relay.recordFailure(stage: "client_failure", error: err)
+                    relay.close()
+                }
+            }
+            self.b.onFailure = { [weak self] err in
+                guard let relay = self else { return }
+                relay.queue.async {
+                    relay.recordFailure(stage: "upstream_failure", error: err)
+                    relay.close()
+                }
             }
             self.pumpReceive(self.ab)
             self.pumpReceive(self.ba)
@@ -300,7 +334,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
 
     private func handleReceived(_ dir: Direction, data: Data?, isDone: Bool, error: Error?) {
         guard !closed else { return }
-        if error != nil {
+        if let error {
+            recordFailure(stage: dir === ab ? "client_read" : "upstream_read", error: error)
             close()
             return
         }
@@ -308,16 +343,19 @@ final class ProxyStreamRelay: @unchecked Sendable {
             let now = DispatchTime.now().uptimeNanoseconds
             activityLock.lock()
             lastActivityNs = now
-            activityLock.unlock()
             if dir === ab {
                 bytesUp &+= UInt64(data.count)
+            } else {
+                bytesDown &+= UInt64(data.count)
+            }
+            activityLock.unlock()
+            if dir === ab {
                 onClientPayload?(data)
                 if !firstUpSeen {
                     firstUpSeen = true
                     armNoDataTimerIfNeeded()
                 }
             } else {
-                bytesDown &+= UInt64(data.count)
                 onServerPayload?(data)
                 if !firstDownSeen {
                     firstDownSeen = true
@@ -357,7 +395,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private func handleSent(_ dir: Direction, length len: Int, error sendErr: Error?) {
         guard !closed else { return }
         dir.inFlight -= len
-        if sendErr != nil {
+        if let sendErr {
+            recordFailure(stage: dir === ab ? "upstream_write" : "client_write", error: sendErr)
             close()
             return
         }
@@ -400,6 +439,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
             onZeroReplyClose = nil
             onClientPayload = nil
             onServerPayload = nil
+            onErrorClose = nil
             let finishCB = onFinish
             onFinish = nil
             finishCB?(bytesDown, bytesUp)
@@ -501,6 +541,11 @@ final class ProxyStreamRelay: @unchecked Sendable {
         onZeroReplyClose = nil
         onClientPayload = nil
         onServerPayload = nil
+        let errCB = onErrorClose
+        onErrorClose = nil
+        if let fail = terminalFailure {
+            errCB?(fail.stage, fail.error, bytesDown, bytesUp)
+        }
         let finishCB = onFinish
         onFinish = nil
         finishCB?(bytesDown, bytesUp)

@@ -48,7 +48,7 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
     private let ipVersion: String
 
     private let queue: DispatchQueue = {
-        let queue = DispatchQueue(label: "com.alick.sdp.hysteria1.swift")
+        let queue = DispatchQueue(label: "com.alick.flame.hysteria1.swift")
         queue.setSpecific(key: Hysteria1SwiftClient.queueKey, value: 1)
         return queue
     }()
@@ -176,7 +176,7 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
             }
             config.packetTransform = Hysteria1PacketTransform(codec: codec)
         }
-        if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
+        if let qlog = ProcessInfo.processInfo.environment["FLAME_SWIFT_QUIC_QLOG"],
            !qlog.isEmpty {
             config.qlogPath = qlog
         }

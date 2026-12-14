@@ -43,10 +43,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private var udpFailure: String?
 
     /// TLS session ticket 缓存：App Group 容器内落盘，进程重启后仍可 0-RTT。
-    /// 自检通过 `SDP_SHADOWQUIC_SESSION_DIR` 指定目录；容器不可用时退内存池。
+    /// 自检通过 `FLAME_SHADOWQUIC_SESSION_DIR` 指定目录；容器不可用时退内存池。
     private static let sessionCache: QUICSessionCache = {
         let environment = ProcessInfo.processInfo.environment
-        if let raw = environment["SDP_SHADOWQUIC_SESSION_DIR"], !raw.isEmpty {
+        if let raw = environment["FLAME_SHADOWQUIC_SESSION_DIR"], !raw.isEmpty {
             return QUICSessionCache(directory: URL(fileURLWithPath: raw,
                                                    isDirectory: true))
         }

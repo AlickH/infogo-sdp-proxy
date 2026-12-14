@@ -15,7 +15,7 @@ final class WiFiName: NSObject, CLLocationManagerDelegate, CWEventDelegate {
 
     /// 启动时已经弹过说明（用户选了「不允许」）就不再重复打扰；
     /// 之后仍可从「实时统计 → 名称」重新发起。
-    private let promptAnsweredKey = "sdp.wifi.ssidPromptAnswered"
+    private let promptAnsweredKey = "flame.wifi.ssidPromptAnswered"
 
     private let manager = CLLocationManager()
     private var monitoring = false

@@ -72,6 +72,9 @@ protocol ProxyDialer: AnyObject {
 
     /// 网络切换或系统休眠/唤醒时关闭内部持有的复用会话/连接池，避免后续请求复用半死连接。
     func resetPooledConnections()
+
+    /// 供诊断日志与协议错误聚合统计使用的协议标识（如 `vless`、`hy2`、`ss`）。
+    var protocolLabel: String { get }
 }
 
 extension ProxyDialer {
@@ -106,6 +109,10 @@ extension ProxyDialer {
     }
 
     var upstreamServer: (host: String, port: UInt16)? { nil }
+
+    var protocolLabel: String {
+        Self.types.first ?? String(describing: Self.self).lowercased()
+    }
 }
 
 extension ProxyDialer {
@@ -1031,7 +1038,7 @@ final class ChainedProxyDialer: ProxyDialer, ChainableDialer, ChainProbeDialer,
     func probeChain(timeout: TimeInterval,
                     completion: @escaping @Sendable (Double?) -> Void) {
         let once = OnceFlag()
-        let queue = DispatchQueue(label: "com.alick.sdp.chain.probe")
+        let queue = DispatchQueue(label: "com.alick.flame.chain.probe")
         queue.asyncAfter(deadline: .now() + timeout) {
             if once.fire() { completion(nil) }
         }

@@ -125,10 +125,10 @@ run_test() {
     echo "--- $label ---"
     CLIENT_LOG="build/reality-client-$log.log"
     set +e
-    # 日志走 SDP_REALITY_LOG 显式指定的文件：默认路径在 NE 容器里，
+    # 日志走 FLAME_REALITY_LOG 显式指定的文件：默认路径在 NE 容器里，
     # 自检进程读不到（RTL_DEBUG 那个环境变量早已随 RTLLog 改造失效）。
     rm -f "$CLIENT_LOG"
-    RV_DEBUG=1 SDP_REALITY_LOG="$CLIENT_LOG" \
+    RV_DEBUG=1 FLAME_REALITY_LOG="$CLIENT_LOG" \
         "$ROOT/build/reality-selftest" "$@" >> "$CLIENT_LOG" 2>&1
     local rc=$?
     set -e

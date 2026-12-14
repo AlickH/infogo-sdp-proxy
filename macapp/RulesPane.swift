@@ -30,7 +30,7 @@ struct RulesPane: View {
     @State private var cachedDisplayedRows: [RuleRow] = []
     @State private var rowsVersion: UInt64 = 0
     /// 列的显示与顺序，持久化到 UserDefaults（关窗重开与重启均保留）。
-    private static let ruleColumnsKey = "sdp.rules.columnCustomization"
+    private static let ruleColumnsKey = "flame.rules.columnCustomization"
     @State private var ruleColumns = TableCustomizationStorage.load(
         RuleRow.self, key: RulesPane.ruleColumnsKey
     )
@@ -631,7 +631,7 @@ struct RuleRow: Identifiable {
 struct RuleDragItem: Transferable {
     let index: Int
 
-    private static let prefix = "sdp-rule:"
+    private static let prefix = "flame-rule:"
 
     private var token: String { "\(Self.prefix)\(index)" }
 

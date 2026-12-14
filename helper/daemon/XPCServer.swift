@@ -45,7 +45,7 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, 
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
         guard Self.verifyPeerCodeSignature(connection: newConnection) else {
-            fputs("FlameHelper: rejected unauthorized XPC connection pid=\(newConnection.processIdentifier)\n", stderr)
+            HelperLog.log(.warning, "xpc", "rejected unauthorized XPC connection pid=\(newConnection.processIdentifier)")
             return false
         }
         newConnection.exportedInterface = NSXPCInterface(with: FlameHelperXPCProtocol.self)

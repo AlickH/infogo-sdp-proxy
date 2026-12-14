@@ -17,15 +17,15 @@ OUT="${OUT:-dist/Flame.app}"
 
 command -v xcodegen >/dev/null 2>&1 || { echo "缺少 xcodegen：brew install xcodegen" >&2; exit 1; }
 
-echo "==> 生成 SDP.xcodeproj"
+echo "==> 生成 Flame.xcodeproj"
 xcodegen generate
 
 echo "==> 构建 Release（2 个 target：SDP + FlameNE）"
 mkdir -p "$DD"
 BUILD_LOG="$DD/xcodebuild.log"
 if ! xcodebuild build \
-  -project SDP.xcodeproj \
-  -scheme SDP \
+  -project Flame.xcodeproj \
+  -scheme Flame \
   -configuration Release \
   -derivedDataPath "$DD" \
   2>&1 | tee "$BUILD_LOG" | tail -5; then

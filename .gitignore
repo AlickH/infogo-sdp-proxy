@@ -1,8 +1,8 @@
 # 构建产物
 dist/
 build/
-Packages/FlameShared/.build/
-SDP.xcodeproj/
+.build/
+Flame.xcodeproj/
 /infogo-sdp-proxy
 *.xcframework
 # libssh2 由 scripts/build-libssh2.sh 生成（与 xcframework 一样不入库）

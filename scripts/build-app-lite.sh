@@ -32,8 +32,8 @@ echo "== 生成工程并构建 Release App"
 xcodegen generate >/dev/null
 mkdir -p "$OUT"
 xcodebuild build \
-    -project SDP.xcodeproj \
-    -target SDP \
+    -project Flame.xcodeproj \
+    -target Flame \
     -configuration Release \
     CONFIGURATION_BUILD_DIR="$OUT" \
     CODE_SIGNING_ALLOWED=NO \

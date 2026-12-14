@@ -145,10 +145,11 @@ struct IPPrefix {
             let proto = raw[9]
             let src = raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)
             let dst = raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
+            let fragOffset = (UInt16(raw[6] & 0x1F) << 8) | UInt16(raw[7])
             var srcPort: UInt16?
             var dstPort: UInt16?
             var tcpFlags: UInt8?
-            if (proto == 6 || proto == 17), raw.count >= ihl + 4 {
+            if fragOffset == 0, (proto == 6 || proto == 17), raw.count >= ihl + 4 {
                 srcPort = (UInt16(raw[ihl]) << 8) | UInt16(raw[ihl + 1])
                 dstPort = (UInt16(raw[ihl + 2]) << 8) | UInt16(raw[ihl + 3])
                 if proto == 6, raw.count >= ihl + 14 {
@@ -166,6 +167,8 @@ struct IPPrefix {
     static func payloadSlice(of packet: Data) -> Data? {
         guard let startOffset = packet.withUnsafeBytes({ raw -> Int? in
             guard raw.count >= 20, (raw[0] >> 4) == 4 else { return nil }
+            let fragOffset = (UInt16(raw[6] & 0x1F) << 8) | UInt16(raw[7])
+            guard fragOffset == 0 else { return nil }
             let proto = raw[9]
             let ihl = Int(raw[0] & 0x0F) * 4
             guard ihl >= 20, raw.count > ihl else { return nil }
@@ -198,6 +201,8 @@ struct IPPrefix {
     /// TCP 是否只带 SYN（不带 payload 的建连包）。
     static func isSYNOnly(of packet: Data) -> Bool {
         guard packet.count >= 20, (packet[0] >> 4) == 4, packet[9] == 6 else { return false }
+        let fragOffset = (UInt16(packet[6] & 0x1F) << 8) | UInt16(packet[7])
+        guard fragOffset == 0 else { return false }
         let ihl = Int(packet[0] & 0x0F) * 4
         guard ihl >= 20, packet.count >= ihl + 14 else { return false }
         let flags = packet[ihl + 13]
@@ -209,6 +214,8 @@ struct IPPrefix {
     /// TCP 标志位是否带 FIN 或 RST——连接结束的信号。
     static func isConnectionEnd(of packet: Data) -> Bool {
         guard packet.count >= 20, (packet[0] >> 4) == 4, packet[9] == 6 else { return false }
+        let fragOffset = (UInt16(packet[6] & 0x1F) << 8) | UInt16(packet[7])
+        guard fragOffset == 0 else { return false }
         let ihl = Int(packet[0] & 0x0F) * 4
         guard ihl >= 20, packet.count >= ihl + 14 else { return false }
         let flags = packet[ihl + 13]

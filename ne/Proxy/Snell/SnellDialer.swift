@@ -467,9 +467,9 @@ private final class SnellObfs {
 final class SnellConnection: @unchecked Sendable {
     private let config: SnellConfig
     private let conn: SnellTransport
-    private let connQueue = DispatchQueue(label: "com.alick.sdp.snell.conn")
-    private let readQueue = DispatchQueue(label: "com.alick.sdp.snell.read")
-    private let sendQueue = DispatchQueue(label: "com.alick.sdp.snell.send")
+    private let connQueue = DispatchQueue(label: "com.alick.flame.snell.conn")
+    private let readQueue = DispatchQueue(label: "com.alick.flame.snell.read")
+    private let sendQueue = DispatchQueue(label: "com.alick.flame.snell.send")
 
     private let lock = NSLock()
     private var rx = Data()
@@ -554,7 +554,7 @@ final class SnellConnection: @unchecked Sendable {
             host: config.server, port: config.port,
             sni: pluginHost, password: pluginPassword,
             version: version, skipVerify: skipVerify,
-            queue: DispatchQueue(label: "com.alick.sdp.snell.shadowtls"),
+            queue: DispatchQueue(label: "com.alick.flame.snell.shadowtls"),
             completion: { result in
                 switch result {
                 case .success(let stream): box.value = (stream, nil)
@@ -597,7 +597,7 @@ final class SnellConnection: @unchecked Sendable {
             label = "Restls"
             RestlsStream(host: config.server, port: config.port, sni: host,
                          options: options, alpn: [], skipVerify: skipVerify,
-                         queue: DispatchQueue(label: "com.alick.sdp.snell.restls"),
+                         queue: DispatchQueue(label: "com.alick.flame.snell.restls"),
                          completion: { result in
                 switch result {
                 case .success(let stream): box.value = (stream, nil)
@@ -710,7 +710,7 @@ final class SnellConnection: @unchecked Sendable {
             }
             if first { semaphore.signal() }
         }
-        conn.start(queue: DispatchQueue(label: "com.alick.sdp.snell.start"))
+        conn.start(queue: DispatchQueue(label: "com.alick.flame.snell.start"))
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
             conn.cancel()
             throw SnellError.transport("TCP 连接超时")
@@ -1952,7 +1952,7 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
 final class SnellProxyStream: ProxyStream, @unchecked Sendable {
     private let connection: SnellConnection
     private let queue: DispatchQueue
-    private let recvQueue = DispatchQueue(label: "com.alick.sdp.snell.recv")
+    private let recvQueue = DispatchQueue(label: "com.alick.flame.snell.recv")
 
     var onFailure: ((Error) -> Void)? {
         didSet {

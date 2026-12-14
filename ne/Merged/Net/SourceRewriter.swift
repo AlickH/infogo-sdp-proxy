@@ -181,18 +181,18 @@ enum SourceRewriter {
                 // UDP 校验和为 0 表示未启用，保持 0。
                 return
             }
-            if oldTC != 0 {
+            if oldTC != 0 || moreFragments {
                 var newTC = incrementalChecksum(old: oldTC,
                                                 old1: old1, old2: old2,
                                                 new1: new1, new2: new2)
-                if newTC == 0 { newTC = 0xFFFF }
+                if proto == 17 && newTC == 0 { newTC = 0xFFFF }
                 p[field] = UInt8(newTC >> 8)
                 p[field + 1] = UInt8(newTC & 0xFF)
-            } else if !moreFragments {
+            } else {
                 // 原 TCP 校验和为 0（例如未填校验和的测试包）：退回就地全量重算。
                 p[field] = 0; p[field + 1] = 0
                 var c = ipv4TransportChecksum(p, ihl: ihl, totalLen: totalLen, proto: proto)
-                if c == 0 { c = 0xFFFF }
+                if proto == 17 && c == 0 { c = 0xFFFF }
                 p[field] = UInt8(c >> 8)
                 p[field + 1] = UInt8(c & 0xFF)
             }
@@ -323,7 +323,7 @@ enum SourceRewriter {
                 let off = proto == 6 ? 16 : 6
                 p[ihl + off] = 0; p[ihl + off + 1] = 0
                 var c = ipv4TransportChecksum(p, ihl: ihl, totalLen: totalLen, proto: proto)
-                if c == 0 { c = 0xFFFF }
+                if proto == 17 && c == 0 { c = 0xFFFF }
                 p[ihl + off] = UInt8(c >> 8); p[ihl + off + 1] = UInt8(c & 0xFF)
             }
         }
@@ -393,7 +393,7 @@ enum SourceRewriter {
                     }
                     while sum >> 16 != 0 { sum = (sum & 0xFFFF) &+ (sum >> 16) }
                     var checksum = UInt16(~sum & 0xFFFF)
-                    if checksum == 0 { checksum = 0xFFFF }
+                    if next == 17 && checksum == 0 { checksum = 0xFFFF }
                     p[field] = UInt8(checksum >> 8)
                     p[field + 1] = UInt8(checksum & 0xFF)
                     return
@@ -416,7 +416,7 @@ enum SourceRewriter {
                 if i < end { sum &+= UInt32(p[i]) << 8 }
                 while sum >> 16 != 0 { sum = (sum & 0xFFFF) &+ (sum >> 16) }
                 var checksum = UInt16(~sum & 0xFFFF)
-                if checksum == 0 { checksum = 0xFFFF }
+                if next == 17 && checksum == 0 { checksum = 0xFFFF }
                 p[field] = UInt8(checksum >> 8)
                 p[field + 1] = UInt8(checksum & 0xFF)
                 return

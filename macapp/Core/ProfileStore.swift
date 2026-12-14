@@ -519,8 +519,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         return true
     }
 
-    /// 重命名并更新节点：替换原节点条目，并把策略组里对 `oldName` 的引用就地
-    /// 改成新名字，避免改名时丢失策略组成员。
+    /// 重命名并更新节点：替换原节点条目，并把规则、策略组、前置链等所有
+    /// 按名字引用旧名的位置就地改成新名字，避免改名后引用悬空。
     @discardableResult
     func renameProxy(from oldName: String, to updated: Profile.Proxy) -> Bool {
         guard !activeIsSubscription else { return false }
@@ -532,12 +532,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             } else {
                 profile.proxies.append(updated)
             }
-            for i in profile.proxyGroups.indices {
-                for j in profile.proxyGroups[i].proxies.indices
-                where profile.proxyGroups[i].proxies[j] == oldName {
-                    profile.proxyGroups[i].proxies[j] = updated.name
-                }
-            }
+            profile.renameOutboundReference(from: oldName, to: updated.name)
         } else if let i = profile.proxies.firstIndex(where: { $0.name == updated.name }) {
             profile.proxies[i] = updated
         } else {
@@ -553,9 +548,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         guard !activeIsSubscription else { return false }
         lock.lock(); defer { lock.unlock() }
         profile.proxies.removeAll { $0.name == name }
-        for i in profile.proxyGroups.indices {
-            profile.proxyGroups[i].proxies.removeAll { $0 == name }
-        }
+        profile.removeOutboundMembership(of: name)
         writeBackToProfileFile()
         return true
     }
@@ -1211,12 +1204,12 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
 extension Notification.Name {
     /// 某份档案的内容被后台改写（订阅拉取），`userInfo["id"]` 是档案 id
-    static let profileContentChanged = Notification.Name("sdp.profile.contentChanged")
+    static let profileContentChanged = Notification.Name("flame.profile.contentChanged")
 }
 
 extension Notification.Name {
     /// 规则页标题栏的「添加规则」
-    static let ruleAdd = Notification.Name("sdp.rule.add")
+    static let ruleAdd = Notification.Name("flame.rule.add")
     /// 规则页标题栏「更多」里的「重置规则命中计数」
-    static let ruleResetHits = Notification.Name("sdp.rule.resetHits")
+    static let ruleResetHits = Notification.Name("flame.rule.resetHits")
 }

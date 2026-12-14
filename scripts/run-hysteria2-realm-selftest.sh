@@ -261,7 +261,7 @@ run_probe() {
     local label="$1"; shift
     echo "==> $label"
     rm -f "$D/probe-$label.log"
-    SDP_HY2_REALM_TRACE=1 SDP_HY2_TRACE=1 "$@" 2>&1 | tee "$D/probe-$label.log"
+    FLAME_HY2_REALM_TRACE=1 FLAME_HY2_TRACE=1 "$@" 2>&1 | tee "$D/probe-$label.log"
 }
 
 realm_common_env() {

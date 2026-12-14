@@ -153,8 +153,12 @@ final class HelperGatewayStore: ObservableObject {
                     self.statusInFlight = false
                     if let decoded {
                         let prevWebProxy = self.supportsWebProxy
+                        let wasRunning = self.isHelperRunning
                         self.consecutiveStatusFailures = 0
                         if !self.isHelperRunning { self.isHelperRunning = true }
+                        if !wasRunning {
+                            AppDiagLog.log(.info, "helper", "FlameHelper 已连接 pid=\(decoded.pid) version=\(decoded.version)")
+                        }
                         if self.helperVersion != decoded.version { self.helperVersion = decoded.version }
                         if self.helperPID != decoded.pid { self.helperPID = decoded.pid }
                         let nextFeatures = Set(decoded.features)
@@ -171,7 +175,10 @@ final class HelperGatewayStore: ObservableObject {
                         self.consecutiveStatusFailures += 1
                         if self.consecutiveStatusFailures >= Self.failureThreshold {
                             let prevWebProxy = self.supportsWebProxy
-                            if self.isHelperRunning { self.isHelperRunning = false }
+                            if self.isHelperRunning {
+                                AppDiagLog.log(.warning, "helper", "FlameHelper 连续 \(self.consecutiveStatusFailures) 次探测无响应，标记为离线")
+                                self.isHelperRunning = false
+                            }
                             if self.helperPID != 0 { self.helperPID = 0 }
                             if !self.features.isEmpty { self.features = [] }
                             if self.gatewayRunning { self.gatewayRunning = false }
@@ -260,6 +267,23 @@ final class HelperGatewayStore: ObservableObject {
         case rescanDevices
         case setSystemSocksProxy(enabled: Bool, host: String, port: Int)
         case setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String])
+
+        var logName: String {
+            switch self {
+            case .wakeUp: return "wakeUp"
+            case .shutdownDaemon: return "shutdownDaemon"
+            case .restartDaemon: return "restartDaemon"
+            case .uninstallDaemon: return "uninstallDaemon"
+            case .applyGateway: return "applyGateway"
+            case .stopGateway: return "stopGateway"
+            case .applyDHCP: return "applyDHCP"
+            case .stopDHCP: return "stopDHCP"
+            case .setDevicePolicy: return "setDevicePolicy"
+            case .rescanDevices: return "rescanDevices"
+            case .setSystemSocksProxy: return "setSystemSocksProxy"
+            case .setSystemWebProxy: return "setSystemWebProxy"
+            }
+        }
     }
 
     private final class XPCOnceGuard: @unchecked Sendable {
@@ -292,6 +316,10 @@ final class HelperGatewayStore: ObservableObject {
     ) {
         let conn = NSXPCConnection(machServiceName: FlameHelperConstants.machServiceName, options: .privileged)
         conn.remoteObjectInterface = NSXPCInterface(with: FlameHelperXPCProtocol.self)
+        let actionName = action.logName
+        conn.interruptionHandler = {
+            AppDiagLog.log(.warning, "helper-xpc", "XPC 连接中断 (\(actionName))")
+        }
         conn.resume()
 
         let once = XPCOnceGuard(conn: conn)
@@ -303,10 +331,12 @@ final class HelperGatewayStore: ObservableObject {
         }
 
         let proxy = conn.remoteObjectProxyWithErrorHandler { error in
+            AppDiagLog.log(.error, "helper-xpc", "XPC 通信失败 (\(actionName)): \(error.localizedDescription)")
             finish(.failure(error))
         } as? FlameHelperXPCProtocol
 
         guard let proxy else {
+            AppDiagLog.log(.error, "helper-xpc", "无法获取 XPC 远端代理 (\(actionName))")
             finish(.success((false, "无法连接本地后台服务")))
             return
         }
@@ -347,12 +377,30 @@ final class HelperGatewayStore: ObservableObject {
 
     /// 通过 Mach XPC 让 FlameHelper 设置或关闭 macOS 系统 SOCKS 代理（需已安装并更新后台服务）。
     func setSystemSocksProxy(enabled: Bool, host: String, port: Int) {
-        Self.performXPC(.setSystemSocksProxy(enabled: enabled, host: host, port: port)) { _ in }
+        Self.performXPC(.setSystemSocksProxy(enabled: enabled, host: host, port: port)) { result in
+            switch result {
+            case .success(let (ok, err)):
+                if !ok {
+                    AppDiagLog.log(.error, "vpn", "设置系统 SOCKS 代理失败 (enabled=\(enabled)): \(err ?? "unknown")")
+                }
+            case .failure(let error):
+                AppDiagLog.log(.error, "vpn", "设置系统 SOCKS 代理 XPC 失败: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// 通过 Mach XPC 让 FlameHelper 设置或关闭 macOS 系统 HTTP/HTTPS 代理，与 NE 隧道解耦以支持无感热切换。
     func setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String]) {
-        Self.performXPC(.setSystemWebProxy(enabled: enabled, host: host, port: port, bypassDomains: bypassDomains)) { _ in }
+        Self.performXPC(.setSystemWebProxy(enabled: enabled, host: host, port: port, bypassDomains: bypassDomains)) { result in
+            switch result {
+            case .success(let (ok, err)):
+                if !ok {
+                    AppDiagLog.log(.error, "vpn", "设置系统 HTTP/HTTPS 代理失败 (enabled=\(enabled)): \(err ?? "unknown")")
+                }
+            case .failure(let error):
+                AppDiagLog.log(.error, "vpn", "设置系统 HTTP/HTTPS 代理 XPC 失败: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// 通过 Mach XPC 按需拉起已安装的 FlameHelper 守护进程；未安装时静默忽略。
@@ -427,15 +475,22 @@ final class HelperGatewayStore: ObservableObject {
         guard let data = try? Self.encoder.encode(config) else { return }
         isApplying = true
         lastActionError = nil
+        AppDiagLog.log(.info, "gateway", "请求应用旁路由网关配置: enabled=\(config.enabled) iface=\(config.interfaceName) dns=\(config.dnsEnabled)")
 
         Self.performXPC(.applyGateway(data)) { [weak self] result in
             guard let self else { return }
             self.isApplying = false
             switch result {
             case .success(let (ok, err)):
+                if ok {
+                    AppDiagLog.log(.notice, "gateway", "旁路由网关配置已生效: enabled=\(config.enabled) iface=\(config.interfaceName)")
+                } else {
+                    AppDiagLog.log(.error, "gateway", "旁路由网关配置应用失败: \(err ?? "unknown")")
+                }
                 self.lastActionError = ok ? nil : (err ?? "网关配置应用失败")
                 self.refreshAll()
             case .failure(let error):
+                AppDiagLog.log(.error, "gateway", "旁路由网关配置 XPC 通信失败: \(error.localizedDescription)")
                 self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
@@ -445,15 +500,22 @@ final class HelperGatewayStore: ObservableObject {
         guard !isApplying else { return }
         isApplying = true
         lastActionError = nil
+        AppDiagLog.log(.info, "gateway", "请求停止旁路由网关")
 
         Self.performXPC(.stopGateway) { [weak self] result in
             guard let self else { return }
             self.isApplying = false
             switch result {
             case .success(let (ok, err)):
+                if ok {
+                    AppDiagLog.log(.notice, "gateway", "旁路由网关已停止")
+                } else {
+                    AppDiagLog.log(.error, "gateway", "停止旁路由网关失败: \(err ?? "unknown")")
+                }
                 self.lastActionError = ok ? nil : (err ?? "停止网关失败")
                 self.refreshAll()
             case .failure(let error):
+                AppDiagLog.log(.error, "gateway", "停止旁路由网关 XPC 通信失败: \(error.localizedDescription)")
                 self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
@@ -464,15 +526,22 @@ final class HelperGatewayStore: ObservableObject {
         guard let data = try? Self.encoder.encode(config) else { return }
         isApplying = true
         lastActionError = nil
+        AppDiagLog.log(.info, "dhcp", "请求应用 DHCP 配置: enabled=\(config.enabled) mode=\(config.mode.rawValue) iface=\(config.interfaceName)")
 
         Self.performXPC(.applyDHCP(data)) { [weak self] result in
             guard let self else { return }
             self.isApplying = false
             switch result {
             case .success(let (ok, err)):
+                if ok {
+                    AppDiagLog.log(.notice, "dhcp", "DHCP 服务配置已生效: enabled=\(config.enabled) mode=\(config.mode.rawValue)")
+                } else {
+                    AppDiagLog.log(.error, "dhcp", "DHCP 配置应用失败: \(err ?? "unknown")")
+                }
                 self.lastActionError = ok ? nil : (err ?? "DHCP 配置应用失败")
                 self.refreshAll()
             case .failure(let error):
+                AppDiagLog.log(.error, "dhcp", "DHCP 配置 XPC 通信失败: \(error.localizedDescription)")
                 self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
@@ -482,15 +551,22 @@ final class HelperGatewayStore: ObservableObject {
         guard !isApplying else { return }
         isApplying = true
         lastActionError = nil
+        AppDiagLog.log(.info, "dhcp", "请求停止 DHCP 服务")
 
         Self.performXPC(.stopDHCP) { [weak self] result in
             guard let self else { return }
             self.isApplying = false
             switch result {
             case .success(let (ok, err)):
+                if ok {
+                    AppDiagLog.log(.notice, "dhcp", "DHCP 服务已停止")
+                } else {
+                    AppDiagLog.log(.error, "dhcp", "停止 DHCP 服务失败: \(err ?? "unknown")")
+                }
                 self.lastActionError = ok ? nil : (err ?? "停止 DHCP 失败")
                 self.refreshAll()
             case .failure(let error):
+                AppDiagLog.log(.error, "dhcp", "停止 DHCP 服务 XPC 通信失败: \(error.localizedDescription)")
                 self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }

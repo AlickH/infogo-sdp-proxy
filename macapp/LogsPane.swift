@@ -6,7 +6,19 @@ import AppKit
 private final class LogsFilterModel: ObservableObject {
     @Published var selectedLevels: Set<LogLevel> = []
     @Published var selectedSources: Set<String> = []
-    @Published private(set) var availableSources: [String] = ["sdp", "ts", "ne"]
+    @Published private(set) var availableSources: [String] = ["app", "event", "ts", "ne"]
+
+    var isOnlyEventSelected: Bool {
+        selectedSources == ["event"]
+    }
+
+    func toggleEventOnly() {
+        if isOnlyEventSelected {
+            selectedSources.removeAll()
+        } else {
+            selectedSources = ["event"]
+        }
+    }
 
     var hasActiveSourceFilter: Bool {
         !selectedSources.isEmpty
@@ -62,11 +74,13 @@ private final class LogsFilterModel: ObservableObject {
 
 private struct LogsLevelCounts: Equatable {
     let all: Int
+    let verbose: Int
     let info: Int
+    let notice: Int
     let warning: Int
     let error: Int
 
-    static let empty = LogsLevelCounts(all: 0, info: 0, warning: 0, error: 0)
+    static let empty = LogsLevelCounts(all: 0, verbose: 0, info: 0, notice: 0, warning: 0, error: 0)
 }
 
 @MainActor
@@ -104,10 +118,53 @@ struct LogsPane: View {
         }
         .clipped()
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                LogsEventQuickFilterLeaf(filterModel: filterModel)
                 LogsFilterToolbarLeaf(filterModel: filterModel)
+                LogsExportDiagnosticsLeaf()
             }
         }
+    }
+}
+
+private struct LogsEventQuickFilterLeaf: View {
+    @ObservedObject var filterModel: LogsFilterModel
+
+    var body: some View {
+        Button {
+            filterModel.toggleEventOnly()
+        } label: {
+            Label(
+                "事件",
+                systemImage: filterModel.isOnlyEventSelected ? "bolt.circle.fill" : "bolt.circle"
+            )
+            .foregroundStyle(filterModel.isOnlyEventSelected ? Color.accentColor : Color.primary)
+        }
+        .help(filterModel.isOnlyEventSelected ? "已仅显示关键事件，点击恢复全部来源" : "一键仅看关键事件（event）")
+        .transaction { $0.animation = nil }
+    }
+}
+
+private struct LogsExportDiagnosticsLeaf: View {
+    @State private var isExporting = false
+
+    var body: some View {
+        Button {
+            DiagnosticBundleExporter.presentSavePanelAndExport(
+                onStart: { isExporting = true },
+                onFinish: { _ in isExporting = false }
+            )
+        } label: {
+            if isExporting {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("导出诊断包…", systemImage: "square.and.arrow.up")
+            }
+        }
+        .disabled(isExporting)
+        .help("导出脱敏后的三端日志、运行状态与环境快照（.zip）")
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -302,7 +359,7 @@ private struct LogsTableContainer: View {
     let search: String
 
     @ObservedObject private var store = LogStore.shared
-    @SceneStorage("sdp.logs.columnCustomization")
+    @SceneStorage("flame.logs.columnCustomization")
     private var columnCustomization = TableColumnCustomization<LogEntry>()
     @State private var sortOrder: [KeyPathComparator<LogEntry>] = [
         KeyPathComparator(\LogEntry.sortTime, order: .reverse),
@@ -368,13 +425,17 @@ private struct LogsTableContainer: View {
         let hasSourceFilter = !plainSources.isEmpty || !tagPairs.isEmpty
         let selectedLevels = filterModel.selectedLevels
 
+        var verboseCount = 0
         var infoCount = 0
+        var noticeCount = 0
         var warnCount = 0
         var errCount = 0
         var uniqueSources = Set<String>()
         for e in store.entries {
             switch e.level {
+            case .verbose: verboseCount += 1
             case .info: infoCount += 1
+            case .notice: noticeCount += 1
             case .warning: warnCount += 1
             case .error: errCount += 1
             }
@@ -388,7 +449,9 @@ private struct LogsTableContainer: View {
 
         let counts = LogsLevelCounts(
             all: store.entries.count,
+            verbose: verboseCount,
             info: infoCount,
+            notice: noticeCount,
             warning: warnCount,
             error: errCount
         )
@@ -476,7 +539,9 @@ private struct LogsTableContainer: View {
     private func levelCell(_ e: LogEntry) -> some View {
         let tint: Color = {
             switch e.level {
+            case .verbose: return .secondary
             case .info: return .blue
+            case .notice: return .teal
             case .warning: return .orange
             case .error: return .red
             }
@@ -486,7 +551,7 @@ private struct LogsTableContainer: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tint)
             Text(e.level.title)
-                .font(.system(size: 11, weight: e.level == .info ? .regular : .medium))
+                .font(.system(size: 11, weight: (e.level == .info || e.level == .verbose) ? .regular : .medium))
                 .foregroundStyle(e.level == .info ? Color.primary : tint)
                 .lineLimit(1)
         }
@@ -509,7 +574,12 @@ private struct LogsTableContainer: View {
     private func textCell(_ e: LogEntry) -> some View {
         Text(e.text)
             .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(e.level == .error ? Color.red : (e.level == .warning ? Color.orange : Color.primary))
+            .foregroundStyle(
+                e.level == .error ? Color.red :
+                    (e.level == .warning ? Color.orange :
+                        (e.level == .notice ? Color.teal :
+                            (e.level == .verbose ? Color.secondary : Color.primary)))
+            )
             .lineLimit(1)
             .truncationMode(.tail)
             .contextMenu {
@@ -536,7 +606,11 @@ private struct LogsStatusBarLeaf: View {
         let activeSources = filterModel.selectedSources.sorted()
         HStack(spacing: 8) {
             HStack(spacing: 6) {
+                if c.verbose > 0 || filterModel.selectedLevels.contains(.verbose) {
+                    levelFilterTag(.verbose, count: c.verbose, tint: .gray)
+                }
                 levelFilterTag(.info, count: c.info, tint: .blue)
+                levelFilterTag(.notice, count: c.notice, tint: .teal)
                 levelFilterTag(.warning, count: c.warning, tint: .orange)
                 levelFilterTag(.error, count: c.error, tint: .red)
             }
@@ -621,6 +695,8 @@ private enum LogsDisplayHelper {
     @MainActor
     static func label(for src: String) -> String {
         if src == "ne" { return "隧道核心" }
+        if src == "app" { return "应用" }
+        if src == "event" { return "事件" }
         if src.hasPrefix("ne:") { return String(src.dropFirst(3)) }
         let names = AppModel.engineNodeNames(for: src)
         if !names.isEmpty { return names.joined(separator: "/") }
@@ -629,6 +705,8 @@ private enum LogsDisplayHelper {
 
     static func symbol(for src: String) -> String {
         switch src {
+        case "app": return "app.badge"
+        case "event": return "bolt.circle"
         case "sdp": return "shield"
         case "ts": return "point.3.connected.trianglepath.dotted"
         case "ne": return "cpu"
@@ -638,6 +716,8 @@ private enum LogsDisplayHelper {
 
     static func color(for src: String) -> Color {
         switch src {
+        case "app": return .indigo
+        case "event": return .purple
         case "sdp": return .blue
         case "ts": return .teal
         case "ne": return .orange

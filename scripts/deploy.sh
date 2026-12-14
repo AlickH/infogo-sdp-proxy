@@ -20,7 +20,7 @@ DST="${DST:-/Applications/Flame.app}"
 # 只能靠对比二进制内容才发现。默认总是重新编译，除非显式 SKIP_BUILD=1。
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> 编译（SKIP_BUILD=1 可跳过）"
-    xcodebuild build -project SDP.xcodeproj -scheme SDP \
+    xcodebuild build -project Flame.xcodeproj -scheme Flame \
         -configuration Release -derivedDataPath build/DerivedData \
         > /tmp/sdp-build.log 2>&1 \
         || { echo "编译失败，详见 /tmp/sdp-build.log" >&2; tail -20 /tmp/sdp-build.log >&2; exit 1; }

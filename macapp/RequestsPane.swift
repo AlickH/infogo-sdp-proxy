@@ -1800,7 +1800,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
 
             // 仅主 Tab 持久化列布局，切 Tab 时同步其余表的列宽/显隐，避免 5 份 autosave 互相覆盖。
             if tabScope == .active {
-                tableView.autosaveName = "sdp.requests.nativeTable.v2"
+                tableView.autosaveName = "flame.requests.nativeTable.v2"
                 tableView.autosaveTableColumns = true
             }
 
@@ -1904,7 +1904,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             .init(id: RequestsColumn.endedAt.rawValue, title: "完成时间", minWidth: 64, idealWidth: 74, sortKey: "endedAt", defaultHidden: true),
         ]
 
-        private static let appColumnExplicitKey = "sdp.requests.appColumnExplicit"
+        private static let appColumnExplicitKey = "flame.requests.appColumnExplicit"
 
         weak var container: NSView?
         var tabs: [RequestsScope: TabState] = [:]
@@ -3124,7 +3124,7 @@ private final class RequestStatusCellView: NSTableCellView {
 /// 真实容量在 NE 里（环形缓冲），主 App 只负责存偏好并写进共享配置；
 /// NE 在启动和热更新时读取，改完不需要断开隧道。
 enum RequestsLimit {
-    static let key = "sdp.requests.limit"
+    static let key = "flame.requests.limit"
     static let `default` = 200
     static let range = 50...2000
 
@@ -3149,8 +3149,8 @@ enum RequestsColumn: String, CaseIterable {
 
 /// 请求表格排序状态持久化（按列名 + 升降序存入 UserDefaults）。
 private enum RequestSortStorage {
-    private static let columnKey = "sdp.requests.sortColumn"
-    private static let ascendingKey = "sdp.requests.sortAscending"
+    private static let columnKey = "flame.requests.sortColumn"
+    private static let ascendingKey = "flame.requests.sortAscending"
 
     static func load() -> [KeyPathComparator<RequestRow>] {
         let col = UserDefaults.standard.string(forKey: columnKey) ?? "startedAt"
@@ -4894,11 +4894,43 @@ struct DiagnosticsPane: View {
     @State private var cacheRows: [CacheRow] = []
     @State private var pendingDelete: CacheRow?
     @State private var cacheMessage = ""
+    @State private var isExportingDiagnostics = false
 
     private var metrics: [String: Any] { state["metrics"] as? [String: Any] ?? [:] }
     private var dns: [String: Any] { state["dns"] as? [String: Any] ?? [:] }
     private var stream: [String: Any] { state["stream"] as? [String: Any] ?? [:] }
     private var providers: [String: Any] { state["providers"] as? [String: Any] ?? [:] }
+    private var protocolErrors: [String: Any] { state["protocolErrors"] as? [String: Any] ?? [:] }
+    private var recentFailureItems: [[String: Any]] { state["recentFailures"] as? [[String: Any]] ?? [] }
+    private var recentFailureTextItems: [String] { state["recentFailures"] as? [String] ?? [] }
+
+    private var openFDsText: String {
+        if let n = state["openFDs"] as? Int {
+            return "\(n)"
+        }
+        if let n = state["openFDs"] as? NSNumber {
+            return "\(n.intValue)"
+        }
+        if let dict = state["openFDs"] as? [String: Any] {
+            let parts = dict.keys.sorted().map { "\($0): \(dict[$0] ?? "-")" }
+            return parts.isEmpty ? "-" : parts.joined(separator: ", ")
+        }
+        return "-"
+    }
+
+    private var sortedRecentFailures: [[String: Any]] {
+        let items = recentFailureItems
+        guard !items.isEmpty else { return [] }
+        let hasTS = items.contains { ($0["ts"] as? Double) != nil || ($0["timestamp"] as? Double) != nil }
+        if hasTS {
+            return Array(items.sorted {
+                let lhs = ($0["ts"] as? Double) ?? ($0["timestamp"] as? Double) ?? 0
+                let rhs = ($1["ts"] as? Double) ?? ($1["timestamp"] as? Double) ?? 0
+                return lhs > rhs
+            }.prefix(10))
+        }
+        return Array(items.suffix(10).reversed())
+    }
 
     private struct CacheRow: Identifiable, Sendable {
         let id = UUID()
@@ -4928,6 +4960,103 @@ struct DiagnosticsPane: View {
                 LabeledContent("出站包", value: "\(metrics["outboundPackets"] ?? "-")")
                 LabeledContent("活跃 TCP", value: "\(stream["activeTcpConnections"] ?? "-")")
                 LabeledContent("活跃 UDP", value: "\(stream["activeUDPFlows"] ?? "-")")
+                LabeledContent("打开 FD 数", value: openFDsText)
+            }
+            Section("协议异常统计") {
+                if protocolErrors.isEmpty {
+                    Text("暂无协议异常").foregroundStyle(.secondary)
+                } else {
+                    ForEach(protocolErrors.keys.sorted(), id: \.self) { proto in
+                        if let detail = protocolErrors[proto] as? [String: Any] {
+                            let total = (detail["total"] as? NSNumber)?.intValue ?? 0
+                            let stages = detail["stages"] as? [String: Any] ?? [:]
+                            let stageText = stages.keys.sorted().map { s in
+                                "\(s)=\((stages[s] as? NSNumber)?.intValue ?? 0)"
+                            }.joined(separator: " · ")
+                            let lastStage = (detail["lastStage"] as? String) ?? ""
+                            let lastError = (detail["lastError"] as? String) ?? ""
+                            VStack(alignment: .leading, spacing: 2) {
+                                LabeledContent(proto.uppercased(), value: "\(total) 次")
+                                if !stageText.isEmpty {
+                                    Text(stageText)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !lastError.isEmpty {
+                                    Text(lastStage.isEmpty ? lastError : "[\(lastStage)] \(lastError)")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } else {
+                            LabeledContent(proto.uppercased(), value: "\(protocolErrors[proto] ?? 0)")
+                        }
+                    }
+                }
+            }
+            Section("最近失败连接") {
+                let failures = sortedRecentFailures
+                if !failures.isEmpty {
+                    ForEach(Array(failures.enumerated()), id: \.offset) { _, item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            let target = (item["host"] as? String)
+                                ?? (item["target"] as? String)
+                                ?? (item["addr"] as? String)
+                                ?? "-"
+                            let proto = (item["proto"] as? String)
+                                ?? (item["protocol"] as? String)
+                                ?? (item["network"] as? String)
+                                ?? ""
+                            let outbound = (item["policy"] as? String)
+                                ?? (item["outbound"] as? String)
+                                ?? (item["proxy"] as? String)
+                                ?? ""
+                            let reason = (item["error"] as? String)
+                                ?? (item["reason"] as? String)
+                                ?? (item["message"] as? String)
+                                ?? "未知错误"
+                            let tsVal = (item["ts"] as? Double) ?? (item["timestamp"] as? Double)
+                            let timeStr = (item["time"] as? String) ?? Self.failureClockText(tsVal)
+                            HStack(spacing: 6) {
+                                Text(target)
+                                    .font(.callout.monospaced())
+                                    .lineLimit(1)
+                                if !proto.isEmpty {
+                                    Text(proto.uppercased())
+                                        .font(.caption2)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                                }
+                                if !outbound.isEmpty {
+                                    Text(outbound)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !timeStr.isEmpty {
+                                    Text(timeStr)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
+                    }
+                } else if !recentFailureTextItems.isEmpty {
+                    ForEach(Array(recentFailureTextItems.suffix(10).reversed().enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                } else {
+                    Text("暂无失败记录").foregroundStyle(.secondary)
+                }
             }
             Section("DNS") {
                 LabeledContent("上游", value: (dns["upstreams"] as? [String] ?? []).joined(separator: ", "))
@@ -4975,6 +5104,25 @@ struct DiagnosticsPane: View {
         }
         .formStyle(.grouped)
         .navigationTitle("诊断")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    DiagnosticBundleExporter.presentSavePanelAndExport(
+                        onStart: { isExportingDiagnostics = true },
+                        onFinish: { _ in isExportingDiagnostics = false }
+                    )
+                } label: {
+                    if isExportingDiagnostics {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("导出诊断包…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .disabled(isExportingDiagnostics)
+                .help("导出脱敏后的三端日志、运行状态与环境快照（.zip）")
+            }
+        }
         .onAppear {
             stateStore.addObserver()
             reloadCacheRows()
@@ -5042,6 +5190,13 @@ struct DiagnosticsPane: View {
                 cacheRows = rows
             }
         }
+    }
+
+    private static func failureClockText(_ ts: Double?) -> String {
+        guard let ts, ts > 0 else { return "" }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f.string(from: Date(timeIntervalSince1970: ts))
     }
 
     nonisolated private static func loadCacheRows() -> [CacheRow] {

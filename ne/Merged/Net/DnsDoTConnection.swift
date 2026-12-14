@@ -132,6 +132,11 @@ final class DoTQuery {
         deadline = Date().addingTimeInterval(timeout)
     }
 
+    var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
+    }
+
     func finish(_ data: Data?) {
         lock.lock()
         if finished { lock.unlock(); return }
@@ -249,6 +254,7 @@ final class DoTChannel: @unchecked Sendable {
         guard let id = allocateIDLocked() else {
             lock.unlock()
             failConnection(conn, reason: "本地事务 ID 耗尽")
+            query.finish(nil)
             return
         }
         query.localID = id
@@ -537,10 +543,11 @@ final class DoTChannel: @unchecked Sendable {
 
         var retry: [DoTQuery] = []
         var failed: [DoTQuery] = []
+        let now = Date()
         for query in inFlight {
             // 已服务过查询的连接断开时，在途查询换新连接重试一次；全新连接
             // 就失败说明上游不可用，不重试，避免把失败放大成握手风暴。
-            if served > 0, query.retries == 0, Date() < query.deadline {
+            if served > 0, !query.isFinished, query.retries == 0, now < query.deadline {
                 query.retries += 1
                 retry.append(query)
             } else {
@@ -550,13 +557,11 @@ final class DoTChannel: @unchecked Sendable {
         for query in failed { query.finish(nil) }
         guard !retry.isEmpty else { return }
 
-        lock.lock()
-        dialWaiters.append(contentsOf: retry)
-        let needDial = !dialing
-        if needDial { dialing = true }
-        lock.unlock()
         Diag.log("dns", "DoT 换新连接重试 \(retry.count) 个在途查询（\(endpoint.label)）")
-        if needDial { startDial() }
+        // 统一经 submit 重新入队/复用已重建连接，避免与并发建连竞态把 dialing 永久锁死在 true。
+        for query in retry {
+            submit(query)
+        }
     }
 
     // MARK: - 空闲关闭

@@ -169,7 +169,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var txBytes: Int64 = 0
 
     private static let decoder = JSONDecoder()
-    private let logQueue = DispatchQueue(label: "com.infogo.sdp.ts.log", qos: .utility)
+    private let logQueue = DispatchQueue(label: "com.alick.flame.ts.log", qos: .utility)
     private var hasStateProfile = false
 
     private var manager: NETunnelProviderManager?

@@ -43,11 +43,20 @@ public enum SharedStore {
 
     /// 常用数据文件路径（字符串形式，供现有按路径编程的代码使用）
     public static var configPath: String { fileURL("sdp-config.json")?.path ?? "" }
-    public static var appLogPath: String { fileURL("app.log")?.path ?? "" }
+    public static var appLogPath: String { fileURL("flame-app.log")?.path ?? "" }
     public static var tsConfigPath: String { fileURL("tailscale.json")?.path ?? "" }
     public static var tsLogPath: String { fileURL("tailscale.log")?.path ?? "" }
     /// UI 诊断日志（原来是 /tmp/sdpvpn.log，沙箱下不可写）
     public static var vpnLogPath: String { fileURL("vpn.log")?.path ?? "" }
+
+    /// 统一三端诊断日志与状态标记路径
+    public static var neLogURL: URL? { directory?.appendingPathComponent("flame-ne.log") }
+    public static var neLogBackupURL: URL? { directory?.appendingPathComponent("flame-ne.log.1") }
+    public static var eventsLogURL: URL? { fileURL("flame-events.jsonl") }
+    public static var eventsLogBackupURL: URL? { fileURL("flame-events.jsonl.1") }
+    public static var appLogURL: URL? { fileURL("flame-app.log") }
+    public static var appLogBackupURL: URL? { fileURL("flame-app.log.1") }
+    public static var dirtyShutdownMarkerURL: URL? { fileURL("flame-ne-running.pid") }
 
     /// 扩展读取的运行配置（UI 写）
     public static var configURL: URL? { fileURL("ne-config.json") }

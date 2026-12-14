@@ -33,7 +33,7 @@ cp "$BASE/profiles-multi.json" "$DATA/profiles.json"
 cp "$BASE/profile-multi.yaml" "$DATA/profiles/e2e.yaml"
 cp "$BASE/profile-multi.yaml" "$DATA/profile.yaml"
 rm -f "$DATA/secrets.json" "$DATA/fakeip.json" "$G/fakeip.json"
-[ -f "$G/sdpne.log" ] && mv "$G/sdpne.log" "$G/sdpne.log.prev"
+[ -f "$G/flame-ne.log" ] && mv "$G/flame-ne.log" "$G/flame-ne.log.prev"
 defaults export com.alick.sdp-proxy /tmp/sdp-prefs.plist 2>/dev/null
 python3 - <<'PY'
 import plistlib

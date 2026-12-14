@@ -438,8 +438,8 @@ vmess_udp_args() { # port sizes [extra...]
 }
 
 # 客户端 JLS 握手日志（证明线上确实做了 random 认证）。
-export SDP_JLS_LOG="$D/jls-client.log"
-export SDP_REALITY_LOG="$D/reality-client.log"
+export FLAME_JLS_LOG="$D/jls-client.log"
+export FLAME_REALITY_LOG="$D/reality-client.log"
 
 # ── 1. 正向：JLS over VMess tcp ─────────────────────────────────────
 info "1. JLS over VMess tcp（mihomo inbound jls-config 显式 SNI）"

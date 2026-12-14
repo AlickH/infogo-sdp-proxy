@@ -35,8 +35,16 @@ final class H2UpstreamStream: @unchecked Sendable {
     private var inFlightSend: PendingSend?
     private var sendFinished = false
 
-    private var responseBuffer = Data()
-    private var responseOffset = 0
+    private struct ResponseChunk {
+        var data: Data
+        var offset: Int
+        /// 该块对应的真实 H2 DATA 流控字节数（合成的 HTTP/1.1 头、chunked 帧头/尾为 0），
+        /// 确保 WINDOW_UPDATE 严格匹配真实 DATA 消费量，不在复用 H2 连接上漂移。
+        var flowBytes: Int
+    }
+
+    private var responseQueue: [ResponseChunk] = []
+    private var responseHead = 0
     private var responseFinished = false
     private var responseError: Error?
     private var waiters: [CheckedContinuation<Data?, Error>] = []
@@ -336,7 +344,11 @@ final class H2UpstreamStream: @unchecked Sendable {
         let error = DialerError.transport("h2 上游已取消")
         if responseError == nil { responseError = error }
         let (groups, chunkContinuation) = extractPendingSendsLocked()
+        let unconsumedFlow = drainAllResponseFlowLocked()
         lock.unlock()
+        if unconsumedFlow > 0 {
+            req?.acknowledgeConsumed(unconsumedFlow)
+        }
         req?.cancel()
         if let chunkContinuation {
             chunkContinuation.resume(throwing: error)
@@ -455,7 +467,7 @@ final class H2UpstreamStream: @unchecked Sendable {
     // MARK: - 接收（h2 → h1）
 
     private enum ReceiveStep {
-        case data(Data)
+        case data(Data, Int)
         case eof
         case wait
         case error(Error)
@@ -463,8 +475,8 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     func receive(max: Int) async throws -> Data? {
         switch try take(max) {
-        case .data(let data):
-            acknowledgeDelivered(data.count)
+        case .data(let data, let flow):
+            acknowledgeDelivered(flow)
             return data
         case .eof: return nil
         case .error(let error): throw error
@@ -472,8 +484,8 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
         return try await withCheckedThrowingContinuation { continuation in
             switch enqueue(continuation, max: max) {
-            case .data(let data):
-                acknowledgeDelivered(data.count)
+            case .data(let data, let flow):
+                acknowledgeDelivered(flow)
                 continuation.resume(returning: data)
             case .eof: continuation.resume(returning: nil)
             case .error(let error): continuation.resume(throwing: error)
@@ -482,24 +494,57 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
     }
 
-    /// 同步取缓冲区（O(1) 游标推进，消除大响应每块 `removeFirst` 的 O(N) 内存搬移）。
+    private func popResponseLocked(max: Int) -> (Data, Int)? {
+        while responseHead < responseQueue.count {
+            let chunk = responseQueue[responseHead]
+            let unread = chunk.data.count - chunk.offset
+            if unread <= 0 {
+                responseHead += 1
+                compactResponseLocked()
+                continue
+            }
+            if max >= unread {
+                let out: Data
+                if chunk.offset == 0 {
+                    out = chunk.data
+                } else {
+                    out = Data(chunk.data[(chunk.data.startIndex + chunk.offset)...])
+                }
+                let flow = chunk.flowBytes
+                responseQueue[responseHead] = ResponseChunk(data: Data(), offset: 0, flowBytes: 0)
+                responseHead += 1
+                compactResponseLocked()
+                return (out, flow)
+            }
+            let take = max
+            let start = chunk.data.startIndex + chunk.offset
+            let out = Data(chunk.data[start..<(start + take)])
+            let flowShare = chunk.flowBytes > 0 ? min(chunk.flowBytes, take) : 0
+            responseQueue[responseHead].offset += take
+            responseQueue[responseHead].flowBytes -= flowShare
+            return (out, flowShare)
+        }
+        return nil
+    }
+
+    private func drainAllResponseFlowLocked() -> Int {
+        var total = 0
+        while responseHead < responseQueue.count {
+            total += responseQueue[responseHead].flowBytes
+            responseHead += 1
+        }
+        responseQueue.removeAll(keepingCapacity: false)
+        responseHead = 0
+        return total
+    }
+
+    /// 同步取缓冲区（O(1) 游标推进，严格按每块真实 DATA flowBytes 回补流控窗口）。
     private func take(_ max: Int) throws -> ReceiveStep {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { throw error }
-        let unread = responseBuffer.count - responseOffset
-        if unread > 0 {
-            if max >= unread && responseOffset == 0 {
-                let out = responseBuffer
-                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
-                return .data(out)
-            }
-            let take = min(max, unread)
-            let start = responseBuffer.startIndex + responseOffset
-            let out = Data(responseBuffer[start..<(start + take)])
-            responseOffset += take
-            compactResponseLocked()
-            return .data(out)
+        if let (out, flow) = popResponseLocked(max: max) {
+            return .data(out, flow)
         }
         return responseFinished ? .eof : .wait
     }
@@ -509,19 +554,8 @@ final class H2UpstreamStream: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { return .error(error) }
-        let unread = responseBuffer.count - responseOffset
-        if unread > 0 {
-            if max >= unread && responseOffset == 0 {
-                let out = responseBuffer
-                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
-                return .data(out)
-            }
-            let take = min(max, unread)
-            let start = responseBuffer.startIndex + responseOffset
-            let out = Data(responseBuffer[start..<(start + take)])
-            responseOffset += take
-            compactResponseLocked()
-            return .data(out)
+        if let (out, flow) = popResponseLocked(max: max) {
+            return .data(out, flow)
         }
         if responseFinished { return .eof }
         waiters.append(continuation)
@@ -530,13 +564,12 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     @inline(__always)
     private func compactResponseLocked() {
-        let unread = responseBuffer.count - responseOffset
-        if unread == 0 {
-            responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
-            responseOffset = 0
-        } else if responseOffset >= 64 * 1024 && responseOffset * 2 >= responseBuffer.count {
-            responseBuffer = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
-            responseOffset = 0
+        if responseHead >= responseQueue.count {
+            responseQueue.removeAll(keepingCapacity: responseQueue.count <= 64)
+            responseHead = 0
+        } else if responseHead >= 32 && responseHead * 2 >= responseQueue.count {
+            responseQueue.removeFirst(responseHead)
+            responseHead = 0
         }
     }
 
@@ -585,7 +618,7 @@ final class H2UpstreamStream: @unchecked Sendable {
                                      headers: headers, headLength: 0)
         let out = head.serialized()
         lock.unlock()
-        deliver(out)
+        deliver(out, flowBytes: 0)
         if bodyForbidden { receiveFinish() }
     }
 
@@ -596,17 +629,21 @@ final class H2UpstreamStream: @unchecked Sendable {
         lock.lock()
         if responseFinished || bodyForbidden {
             lock.unlock()
+            acknowledgeDelivered(data.count)
             return
         }
         var payload = data
+        var discardedBytes = 0
         if let remaining = responseRemaining {
             if remaining <= 0 {
                 lock.unlock()
                 log("h2 上游 body 超过 Content-Length，丢弃多余 \(data.count)B")
+                acknowledgeDelivered(data.count)
                 return
             }
             if data.count > remaining {
-                log("h2 上游 body 超过 Content-Length，截断 \(data.count - remaining)B")
+                discardedBytes = data.count - remaining
+                log("h2 上游 body 超过 Content-Length，截断 \(discardedBytes)B")
                 payload = Data(data.prefix(remaining))
             }
             responseRemaining = remaining - payload.count
@@ -624,7 +661,10 @@ final class H2UpstreamStream: @unchecked Sendable {
             framed = payload
         }
         lock.unlock()
-        deliver(framed)
+        if discardedBytes > 0 {
+            acknowledgeDelivered(discardedBytes)
+        }
+        deliver(framed, flowBytes: payload.count)
     }
 
     private func receiveFinish() {
@@ -645,35 +685,20 @@ final class H2UpstreamStream: @unchecked Sendable {
         let waiters = self.waiters
         self.waiters = []
         if !tail.isEmpty {
-            if responseBuffer.count == responseOffset {
-                responseBuffer = tail
-                responseOffset = 0
-            } else {
-                responseBuffer.append(tail)
-            }
+            responseQueue.append(ResponseChunk(data: tail, offset: 0, flowBytes: 0))
         }
         lock.unlock()
         // 先把手上的缓冲区发给等待者，剩下的按 EOF 结束。
         var index = 0
         while index < waiters.count {
             lock.lock()
-            let unread = responseBuffer.count - responseOffset
-            if unread > 0 {
-                let waiter = waiters[index]
-                let data: Data
-                if responseOffset == 0 {
-                    data = responseBuffer
-                } else {
-                    data = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
-                }
-                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
-                responseOffset = 0
-                lock.unlock()
-                acknowledgeDelivered(data.count)
+            let popped = popResponseLocked(max: Int.max)
+            let waiter = waiters[index]
+            lock.unlock()
+            if let (data, flow) = popped {
+                acknowledgeDelivered(flow)
                 waiter.resume(returning: data)
             } else {
-                let waiter = waiters[index]
-                lock.unlock()
                 waiter.resume(returning: nil)
             }
             index += 1
@@ -689,7 +714,11 @@ final class H2UpstreamStream: @unchecked Sendable {
         let waiters = self.waiters
         self.waiters = []
         let (groups, chunkContinuation) = extractPendingSendsLocked()
+        let unconsumedFlow = drainAllResponseFlowLocked()
         lock.unlock()
+        if unconsumedFlow > 0 {
+            acknowledgeDelivered(unconsumedFlow)
+        }
         if let chunkContinuation {
             chunkContinuation.resume(throwing: error)
         }
@@ -701,7 +730,7 @@ final class H2UpstreamStream: @unchecked Sendable {
         releaseOnce()
     }
 
-    /// 手动窗口回补点：字节真正交给引擎时才按交付量回补流级与连接级窗口。
+    /// 手动窗口回补点：字节真正交给引擎时才按真实 H2 DATA 字节数回补流级与连接级窗口。
     private func acknowledgeDelivered(_ count: Int) {
         guard count > 0 else { return }
         lock.lock()
@@ -710,21 +739,18 @@ final class H2UpstreamStream: @unchecked Sendable {
         req?.acknowledgeConsumed(count)
     }
 
-    private func deliver(_ data: Data) {
+    private func deliver(_ data: Data, flowBytes: Int) {
         guard !data.isEmpty else { return }
         var waiter: CheckedContinuation<Data?, Error>?
         lock.lock()
         if !waiters.isEmpty {
             waiter = waiters.removeFirst()
-        } else if responseBuffer.count == responseOffset {
-            responseBuffer = data
-            responseOffset = 0
         } else {
-            responseBuffer.append(data)
+            responseQueue.append(ResponseChunk(data: data, offset: 0, flowBytes: flowBytes))
         }
         lock.unlock()
         if let waiter {
-            acknowledgeDelivered(data.count)
+            acknowledgeDelivered(flowBytes)
             waiter.resume(returning: data)
         }
     }

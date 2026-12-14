@@ -24,7 +24,11 @@ final class PacketDispatcher: @unchecked Sendable {
     /// IPv6 路由表。与 IPv4 分表，查找只按目的地址（规则引擎目前是
     /// IPv4-only，IPv6 流量按「引擎路由 → FINAL」分流）。
     var table6: RouteTable6?
-    var running = false
+    private let _running = Atomic<Bool>(false)
+    var running: Bool {
+        get { _running.load(ordering: .acquiring) }
+        set { _running.store(newValue, ordering: .releasing) }
+    }
 
     /// IPv4 热路径定长连接键（零 String 分配）。
     struct PinnedKey4: Hashable {
@@ -72,7 +76,7 @@ final class PacketDispatcher: @unchecked Sendable {
 
     /// pump 的串行处理队列。`readPackets` 回调、PROCESS 查询结果的回放都在这条
     /// 队列上执行，保证同一 flow 的包不会被并发分类，也让挂起表无需额外加锁。
-    let pumpQueue = DispatchQueue(label: "com.alick.sdp.pump", qos: .userInitiated)
+    let pumpQueue = DispatchQueue(label: "com.alick.flame.pump", qos: .userInitiated)
 
     /// 等待 PROCESS 查询结果的 flow。只在 pumpQueue 上访问。
     enum PendingProcessKey: Hashable {
@@ -222,7 +226,7 @@ final class PacketDispatcher: @unchecked Sendable {
     var reportedWriteFailedByEngine: [String: Int] = [:]
 
     // 假 IP 回程 NAT 与 L3 流源地址表（由 PacketDispatcher+Pump 访问，全部采用定长整型键零 String 分配）
-    var fakeNAT: [UInt32: UInt32] = [:]
+    var fakeNAT: [UInt32: (fakeIP: UInt32, lastSeenNs: UInt64)] = [:]
     var fakeFlowNAT: [FakeFlowKey: FlowNAT] = [:]
     let fakeNATLock = NSLock()
     var flowKernelSources: [FlowKey: (src: UInt32, lastSeenNs: UInt64)] = [:]
@@ -230,6 +234,10 @@ final class PacketDispatcher: @unchecked Sendable {
     var warnedFakeNATFull = false
     var warnedMissingFinal = false
     var inboundSeq: UInt64 = 0
+
+    deinit {
+        setMITMHostPredicate(nil)
+    }
 
     init(flow: NEPacketTunnelFlow) {
         self.flow = flow
@@ -254,6 +262,8 @@ final class PacketDispatcher: @unchecked Sendable {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         fakeNATLock.lock()
         let inFlowNAT = fakeFlowNAT.values.contains {
+            $0.fakeIP == ipU32 && nowNs &- $0.lastSeenNs < Self.fakeFlowIdleNs
+        } || fakeNAT.values.contains {
             $0.fakeIP == ipU32 && nowNs &- $0.lastSeenNs < Self.fakeFlowIdleNs
         }
         fakeNATLock.unlock()
@@ -527,11 +537,13 @@ final class PacketDispatcher: @unchecked Sendable {
 
     /// 本地代理做 IP-CIDR/GEOIP 匹配时按需解析真实 IP。
     func resolveDirectIPv4(_ host: String) -> UInt32? {
-        dnsProxy?.resolveDirectIPv4(host)
+        let proxy = lock.withLock { dnsProxy }
+        return proxy?.resolveDirectIPv4(host)
     }
 
     func dnsMetrics() -> [String: Any] {
-        dnsProxy?.metrics() ?? [:]
+        let proxy = lock.withLock { dnsProxy }
+        return proxy?.metrics() ?? [:]
     }
 
     /// 供 state.json 暴露的运行时指标；不参与数据面判定。
@@ -610,10 +622,11 @@ final class PacketDispatcher: @unchecked Sendable {
             && !extraExcludes.contains(ip + "/32") {
             extraExcludes.append(ip + "/32")
         }
+        let existingDNSProxy = dnsProxy
         lock.unlock()
         // 引擎/配置变更后，已存在的 DnsProxy 必须同步上游，否则新配置
         // 只在下次冷启动才生效（DoT/DoH 与自定义 DNS 都受影响）。
-        dnsProxy?.setUpstreams(upstream)
+        existingDNSProxy?.setUpstreams(upstream)
 
         // utun 的 addresses 第 0 项会被内核当作主源地址。终结型引擎的
         // 198.19.0.1/24 必须先于 WG/Tailnet 的 L3 标识地址（10.0.0.3 等），
@@ -648,6 +661,7 @@ final class PacketDispatcher: @unchecked Sendable {
                 // 同时把 L3 隧道（WG/Tailnet 等）的精细网段与规则网段放进 includedRoutes，
                 // 确保按最长前缀匹配优先于 excludedRoutes 里更宽泛的 /8、/16 私网段。
                 for cidr in l3TunnelCIDRs where !cidr.contains(":") {
+                    if let pfx = IPPrefix(cidr: cidr), (UInt32(bigEndian: pfx.address) >> 24) == 127 { continue }
                     guard seenIncluded.insert(cidr).inserted else { continue }
                     routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
                                               subnetMask: cidrMask(cidr)))
@@ -656,6 +670,7 @@ final class PacketDispatcher: @unchecked Sendable {
                 // 非默认路由：接管引擎声明的网段 + 用户规则里显式指向 L3 隧道的 IP-CIDR 网段。
                 // 直连真实 IP 的公网流量不进隧道，靠 DNS 假 IP 把域名流量拉进来。
                 for cidr in list.flatMap(\.routes) + ruleTunnelCIDRs where !cidr.contains(":") {
+                    if let pfx = IPPrefix(cidr: cidr), (UInt32(bigEndian: pfx.address) >> 24) == 127 { continue }
                     guard seenIncluded.insert(cidr).inserted else { continue }
                     routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
                                               subnetMask: cidrMask(cidr)))
@@ -669,7 +684,9 @@ final class PacketDispatcher: @unchecked Sendable {
             // 两种模式都需要：全接管下它被 /1 覆盖，但显式写出来能避免
             // 将来改路由策略时把它漏掉。
             for cidr in lock.withLock({ extraIncludes }) where !cidr.contains(":") {
-                guard IPPrefix(cidr: cidr) != nil, seenIncluded.insert(cidr).inserted else { continue }
+                guard let pfx = IPPrefix(cidr: cidr),
+                      (UInt32(bigEndian: pfx.address) >> 24) != 127,
+                      seenIncluded.insert(cidr).inserted else { continue }
                 routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
                                           subnetMask: cidrMask(cidr)))
             }
@@ -699,7 +716,7 @@ final class PacketDispatcher: @unchecked Sendable {
                 // 回环地址永远不进 utun，把它作为 route 目的地会被 NE 判为非法：
                 // "IPv4 routes are invalid: IPv4Route Destination address is loopback"，
                 // 整份网络设置会被丢弃（隧道显示已连接但一个包都不走）。
-                guard pfx.address != IPPrefix.parseIP("127.0.0.1") else { return nil }
+                guard (UInt32(bigEndian: pfx.address) >> 24) != 127 else { return nil }
                 let bits = pfx.mask.byteSwapped
                 let mask = "\((bits >> 24) & 255).\((bits >> 16) & 255).\((bits >> 8) & 255).\(bits & 255)"
                 return NEIPv4Route(destinationAddress: cidrHost(cidr), subnetMask: mask)
@@ -785,82 +802,70 @@ final class PacketDispatcher: @unchecked Sendable {
     func startDNS() {
         lock.lock()
         let upstreams = dnsUpstreams
+        let alreadyExists = (dnsProxy != nil)
+        let strip = echStripPredicate
+        let policy = dnsPolicy
+        let hosts = hostsEntries
+        let readEtc = readEtcHosts
+        let fbServers = dnsFallbackServers
+        let fbFilter = dnsFallbackFilter
+        let fbGeo = dnsGeoIPCheck
+        let fakeV6 = fakeIPv6Enabled
+        let realIPs = alwaysRealIPPatterns
+        let v6Exp = ipv6Explicit
+        let svcb = allowDNSSVCB
         lock.unlock()
+        guard !alreadyExists else { return }
         guard !upstreams.isEmpty else {
             Diag.log("dns", "无上游 DNS，跳过代理")
             return
         }
-        if dnsProxy == nil {
-            let proxy = DnsProxy(pool: fakeIPPool, upstreams: upstreams)
-            // 判定这个域名要不要走隧道。判 true 才给它分配假 IP。
-            //
-            // 直连的域名必须拿真实 IP：假 IP 只对「用户态重建连接」的
-            // 出口可行，DIRECT 的回程由内核直接收发、我们改不到源地址，
-            // 应用会因回包来源不符而 RST。
-            proxy.decide = { [weak self] domain, port in
-                guard let self else { return .pass }
-                return self.decideDNS(domain: domain, port: port)
-            }
-            // 上游连续失败只记录健康事件，**不要在运行时偷偷关闭 DNS 接管**。
-            // 那会改变用户的 DNS 隐私/分流策略，并让已缓存的 fake-IP 与
-            // 新解析进入两种状态。真正的恢复靠上游冷却/半开探测；查询本身
-            // 由 DnsProxy 超时后回 SERVFAIL。
-            proxy.onCircuitBreak = { reason in
-                Diag.log("dns", "上游连续失败：\(reason)（保持接管，不做自动回落）")
-            }
-            proxy.magicAnswer = { [weak self] query in
-                self?.answerMagicDNS(query)
-            }
-            lock.lock()
-            let strip = echStripPredicate
-            let policy = dnsPolicy
-            let hosts = hostsEntries
-            let readEtc = readEtcHosts
-            lock.unlock()
-            proxy.setECHStripPredicate(strip)
-            proxy.setPolicy(policy)
-            proxy.setHosts(hosts, readEtcHosts: readEtc)
-            lock.lock()
-            let fbServers = dnsFallbackServers
-            let fbFilter = dnsFallbackFilter
-            let fbGeo = dnsGeoIPCheck
-            let fakeV6 = fakeIPv6Enabled
-            let realIPs = alwaysRealIPPatterns
-            let v6Exp = ipv6Explicit
-            let svcb = allowDNSSVCB
-            lock.unlock()
-            proxy.setFallback(servers: fbServers, filter: fbFilter,
-                              geoipIsCN: fbGeo)
-            proxy.setFakeIPv6Enabled(fakeV6)
-            proxy.setAlwaysRealIP(realIPs)
-            proxy.setIPv6Explicit(v6Exp)
-            proxy.setAllowDNSSVCB(svcb)
+        let proxy = DnsProxy(pool: fakeIPPool, upstreams: upstreams)
+        // 判定这个域名要不要走隧道。判 true 才给它分配假 IP。
+        //
+        // 直连的域名必须拿真实 IP：假 IP 只对「用户态重建连接」的
+        // 出口可行，DIRECT 的回程由内核直接收发、我们改不到源地址，
+        // 应用会因回包来源不符而 RST。
+        proxy.decide = { [weak self] domain, port in
+            guard let self else { return .pass }
+            return self.decideDNS(domain: domain, port: port)
+        }
+        // 上游连续失败只记录健康事件，**不要在运行时偷偷关闭 DNS 接管**。
+        // 那会改变用户的 DNS 隐私/分流策略，并让已缓存的 fake-IP 与
+        // 新解析进入两种状态。真正的恢复靠上游冷却/半开探测；查询本身
+        // 由 DnsProxy 超时后回 SERVFAIL。
+        proxy.onCircuitBreak = { reason in
+            Diag.log("dns", "上游连续失败：\(reason)（保持接管，不做自动回落）")
+        }
+        proxy.magicAnswer = { [weak self] query in
+            self?.answerMagicDNS(query)
+        }
+        proxy.setECHStripPredicate(strip)
+        proxy.setPolicy(policy)
+        proxy.setHosts(hosts, readEtcHosts: readEtc)
+        proxy.setFallback(servers: fbServers, filter: fbFilter,
+                          geoipIsCN: fbGeo)
+        proxy.setFakeIPv6Enabled(fakeV6)
+        proxy.setAlwaysRealIP(realIPs)
+        proxy.setIPv6Explicit(v6Exp)
+        proxy.setAllowDNSSVCB(svcb)
+        let installed = lock.withLock { () -> Bool in
+            guard dnsProxy == nil else { return false }
             dnsProxy = proxy
+            return true
+        }
+        if installed {
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
-            // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
-            // 并且反查能拿回来。系统 DNS 未接管时，这是唯一能验证链路的路径。
-            if let proxy = dnsProxy {
-                let q = Self.buildQuery("bip.cscec5b.com.cn")
-                _ = proxy.handle(query: q) { [weak self] resp in
-                    guard let self, let resp else {
-                        Diag.log("dns", "自检失败：无响应")
-                        return
-                    }
-                    let ips = DnsMessage.parseAnswers(resp).map(\.ip)
-                    Diag.log("dns", "自检解析 = \(ips.joined(separator: ","))")
-                    guard let fake = ips.first else { return }
-                    if let back = self.fakeIPPool.lookup(fakeIP: fake) {
-                        Diag.log("dns", "自检反查 \(fake) → \(back.domain) 真实=\(back.realIPs.joined(separator: ","))")
-                    } else {
-                        Diag.log("dns", "自检反查 \(fake) 失败（表中无此地址）")
-                    }
-                }
-            }
         }
     }
 
     func stopDNS() {
-        dnsProxy = nil
+        let proxy = lock.withLock { () -> DnsProxy? in
+            let p = dnsProxy
+            dnsProxy = nil
+            return p
+        }
+        proxy?.resetForNetworkChange()
     }
 
     /// 问所有引擎的 MagicDNS：谁认领这个 zone 谁回答。
@@ -909,6 +914,15 @@ final class PacketDispatcher: @unchecked Sendable {
     func sweepFakeIPs() {
         sweepFakeFlows()
         tunnelRequests.sweep()
+        let now = Date()
+        pinnedLock.lock()
+        if !pinnedFlows4.isEmpty {
+            pinnedFlows4 = pinnedFlows4.filter { $0.value.expires > now }
+        }
+        if !pinnedFlows6.isEmpty {
+            pinnedFlows6 = pinnedFlows6.filter { $0.value.expires > now }
+        }
+        pinnedLock.unlock()
     }
 
     /// 上游 DNS 变更（界面可改）
@@ -956,8 +970,11 @@ final class PacketDispatcher: @unchecked Sendable {
 
     func setUpstreamDNS(_ list: [String]) {
         guard !list.isEmpty else { return }
-        lock.lock(); dnsUpstreams = list; lock.unlock()
-        dnsProxy?.setUpstreams(list)
+        lock.lock()
+        dnsUpstreams = list
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setUpstreams(list)
     }
 
     /// 在 start 之前注入 pcap 写入点。
@@ -1191,6 +1208,7 @@ final class PacketDispatcher: @unchecked Sendable {
 
     func stop() {
         running = false
+        setMITMHostPredicate(nil)
         pumpQueue.async { [weak self] in
             self?.clearPendingProcessFlows()
         }
@@ -1373,23 +1391,42 @@ final class PacketDispatcher: @unchecked Sendable {
         let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         if let cached = pinnedCache4[slot], cached.epoch == epoch,
            cached.key == key, cached.expires > now {
+            if cached.expires.timeIntervalSince(now) < 150 {
+                let renewed = now.addingTimeInterval(300)
+                pinnedLock.lock()
+                if let existing = pinnedFlows4[key] {
+                    pinnedFlows4[key] = (existing.outbound, existing.rule, renewed)
+                }
+                pinnedLock.unlock()
+                pinnedCache4[slot] = PinnedCacheEntry4(
+                    key: key, outbound: cached.outbound, rule: cached.rule,
+                    expires: renewed, epoch: epoch)
+            }
             lookup.hits += 1
             return (cached.outbound, cached.rule)
         }
-        pinnedLock.lock(); defer { pinnedLock.unlock() }
+        pinnedLock.lock()
         guard let flow = pinnedFlows4[key] else {
+            pinnedLock.unlock()
             lookup.misses += 1
             return nil
         }
-        if flow.expires < now {
+        if flow.expires <= now {
             pinnedFlows4.removeValue(forKey: key)
+            pinnedLock.unlock()
             lookup.misses += 1
             return nil
         }
+        var expires = flow.expires
+        if expires.timeIntervalSince(now) < 150 {
+            expires = now.addingTimeInterval(300)
+            pinnedFlows4[key] = (flow.outbound, flow.rule, expires)
+        }
+        pinnedLock.unlock()
         lookup.misses += 1
         pinnedCache4[slot] = PinnedCacheEntry4(key: key, outbound: flow.outbound,
                                                rule: flow.rule,
-                                               expires: flow.expires, epoch: epoch)
+                                               expires: expires, epoch: epoch)
         return (flow.outbound, flow.rule)
     }
 
@@ -1409,6 +1446,12 @@ final class PacketDispatcher: @unchecked Sendable {
         }
         if pinnedFlows4.count > 20_000 {
             pinnedFlows4 = pinnedFlows4.filter { $0.value.expires > now }
+            if pinnedFlows4.count > 20_000 {
+                let keep = pinnedFlows4
+                    .sorted { $0.value.expires > $1.value.expires }
+                    .prefix(10_000)
+                pinnedFlows4 = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            }
         }
         pinnedLock.unlock()
         pinnedCache4[key.hashValue & 15] = PinnedCacheEntry4(
@@ -1429,23 +1472,42 @@ final class PacketDispatcher: @unchecked Sendable {
         let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         if let cached = pinnedCache6[slot], cached.epoch == epoch,
            cached.key == key, cached.expires > now {
+            if cached.expires.timeIntervalSince(now) < 150 {
+                let renewed = now.addingTimeInterval(300)
+                pinnedLock.lock()
+                if let existing = pinnedFlows6[key] {
+                    pinnedFlows6[key] = (existing.outbound, existing.rule, renewed)
+                }
+                pinnedLock.unlock()
+                pinnedCache6[slot] = PinnedCacheEntry6(
+                    key: key, outbound: cached.outbound, rule: cached.rule,
+                    expires: renewed, epoch: epoch)
+            }
             lookup.hits += 1
             return (cached.outbound, cached.rule)
         }
-        pinnedLock.lock(); defer { pinnedLock.unlock() }
+        pinnedLock.lock()
         guard let flow = pinnedFlows6[key] else {
+            pinnedLock.unlock()
             lookup.misses += 1
             return nil
         }
-        if flow.expires < now {
+        if flow.expires <= now {
             pinnedFlows6.removeValue(forKey: key)
+            pinnedLock.unlock()
             lookup.misses += 1
             return nil
         }
+        var expires = flow.expires
+        if expires.timeIntervalSince(now) < 150 {
+            expires = now.addingTimeInterval(300)
+            pinnedFlows6[key] = (flow.outbound, flow.rule, expires)
+        }
+        pinnedLock.unlock()
         lookup.misses += 1
         pinnedCache6[slot] = PinnedCacheEntry6(key: key, outbound: flow.outbound,
                                                rule: flow.rule,
-                                               expires: flow.expires, epoch: epoch)
+                                               expires: expires, epoch: epoch)
         return (flow.outbound, flow.rule)
     }
 
@@ -1465,6 +1527,12 @@ final class PacketDispatcher: @unchecked Sendable {
         }
         if pinnedFlows6.count > 20_000 {
             pinnedFlows6 = pinnedFlows6.filter { $0.value.expires > now }
+            if pinnedFlows6.count > 20_000 {
+                let keep = pinnedFlows6
+                    .sorted { $0.value.expires > $1.value.expires }
+                    .prefix(10_000)
+                pinnedFlows6 = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            }
         }
         pinnedLock.unlock()
         pinnedCache6[key.hashValue & 15] = PinnedCacheEntry6(
@@ -1501,11 +1569,18 @@ final class PacketDispatcher: @unchecked Sendable {
     func interceptDNS(_ packet: Data, dst: UInt32, hijackFilter: HijackDNSFilter? = nil) -> Bool {
         let isLocalDNS = (dst == dnsAddrU32)
         if isLocalDNS {
-            guard packet.count > 28, packet[9] == 17 else { return true }
+            guard packet.count >= 20 else { return true }
             let ihl = Int(packet[0] & 0x0F) * 4
-            guard ihl >= 20, packet.count > ihl + 8 else { return true }
+            guard ihl >= 20, packet.count >= ihl + 4 else { return true }
             let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-            guard dstPort == 53 else { return true }
+            if packet[9] == 6 {
+                if dstPort == 53, IPPrefix.isSYNOnly(of: packet),
+                   let rst = RejectResponder.response(for: packet) {
+                    self.writeToFlow(rst)
+                }
+                return true
+            }
+            guard packet[9] == 17, packet.count > ihl + 8, dstPort == 53 else { return true }
         } else {
             let filter = hijackFilter ?? lock.withLock { hijackDNSFilter }
             guard !filter.isEmpty else { return false }
@@ -1528,6 +1603,7 @@ final class PacketDispatcher: @unchecked Sendable {
             // 而不是等十几秒超时。DNS 接管状态由显式配置控制，不在这里改。
             if let body = DnsMessage.servfail(query: Data(payload)),
                let reply = Self.buildUDPReply(query: packet, payload: body) {
+                self.pcapSink?.append(reply, outbound: true)
                 flow.writePackets([reply], withProtocols: [NSNumber(value: AF_INET)])
             }
             return true
@@ -1541,6 +1617,7 @@ final class PacketDispatcher: @unchecked Sendable {
             let body = response ?? DnsMessage.servfail(query: Data(payload))
             guard let body else { return }
             if let reply = Self.buildUDPReply(query: packet, payload: body) {
+                self.pcapSink?.append(reply, outbound: true)
                 self.flow.writePackets([reply], withProtocols: [NSNumber(value: AF_INET)])
             }
         }
@@ -1688,13 +1765,25 @@ final class PacketDispatcher: @unchecked Sendable {
               let colon = text.firstIndex(of: ":") else {
             // 没有「引擎名:」前缀时广播给所有引擎，取第一个非空回复。
             // 节点名由用户随便改，调用方不一定知道当前引擎叫什么。
-            var reply: Data?
+            let group = DispatchGroup()
+            let replyLock = NSLock()
+            nonisolated(unsafe) var reply: Data?
             for e in list {
+                group.enter()
                 e.handleMessage(data) { r in
-                    if reply == nil, let r { reply = r }
+                    if let r {
+                        replyLock.lock()
+                        if reply == nil { reply = r }
+                        replyLock.unlock()
+                    }
+                    group.leave()
                 }
             }
-            completion(reply)
+            nonisolated(unsafe) let cb = completion
+            group.notify(queue: .global(qos: .userInitiated)) {
+                let finalReply = replyLock.withLock { reply }
+                cb(finalReply)
+            }
             return
         }
         let body = String(text[text.index(after: colon)...])

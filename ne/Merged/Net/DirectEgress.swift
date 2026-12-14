@@ -28,7 +28,7 @@ final class PhysicalPath: @unchecked Sendable {
     private var started = false
 
     private let monitor = NWPathMonitor()
-    private let monitorQueue = DispatchQueue(label: "sdp.physical-path")
+    private let monitorQueue = DispatchQueue(label: "com.alick.flame.physical-path")
     private let firstPath = DispatchSemaphore(value: 0)
 
     /// 直连出口用的接口对象；未就绪时为 nil。
@@ -94,7 +94,7 @@ final class PhysicalPath: @unchecked Sendable {
     }
 
     private static func primaryInterfaceName() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "sdp.physical-path" as CFString, nil, nil),
+        guard let store = SCDynamicStoreCreate(nil, "com.alick.flame.physical-path" as CFString, nil, nil),
               let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
                         as? [String: Any],
               let name = value["PrimaryInterface"] as? String,
@@ -642,16 +642,59 @@ enum DirectEgress {
     }
 }
 
+/// 由 `DispatchSource` cancel handler 强持有的 FD 关闭盒，
+/// 确保即使 `DirectTCPStream` 已进入 `deinit`，最后一个 source 取消后仍会关闭 `fd`；
+/// 当不存在活跃 source 时经 `queue.async` 串行关闭，避免与 `queue` 上正在执行的 `recv`/`send`/`shutdown` 竞态。
+private final class DirectFDCloseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    let fd: Int32
+    private var openSources = 0
+    private var closing = false
+    private var fdClosed = false
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func addSource() {
+        lock.lock()
+        openSources += 1
+        lock.unlock()
+    }
+
+    func sourceCancelled() {
+        lock.lock()
+        openSources = max(0, openSources - 1)
+        let shouldClose = closing && openSources == 0 && !fdClosed
+        if shouldClose { fdClosed = true }
+        lock.unlock()
+        if shouldClose {
+            Darwin.close(fd)
+        }
+    }
+
+    func markClosing(on queue: DispatchQueue) {
+        lock.lock()
+        closing = true
+        let shouldCloseNow = (openSources == 0 && !fdClosed)
+        if shouldCloseNow { fdClosed = true }
+        lock.unlock()
+        if shouldCloseNow {
+            let fdToClose = fd
+            queue.async { Darwin.close(fdToClose) }
+        }
+    }
+}
+
 /// 基于非阻塞 POSIX TCP socket 的 `ProxyStream`（用于 `DirectEgress` 绑定物理网卡直连）。
 final class DirectTCPStream: ProxyStream, @unchecked Sendable {
     private let fd: Int32
+    private let closeBox: DirectFDCloseBox
     private let queue: DispatchQueue
     private let callbacks: CallbackDispatcher
     private let lock = NSLock()
 
     private var closed = false
-    private var fdClosed = false
-    private var openSources = 0
 
     private var readSource: DispatchSourceRead?
     private var readResumed = false
@@ -676,6 +719,7 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
 
     init(fd: Int32, queue: DispatchQueue) {
         self.fd = fd
+        self.closeBox = DirectFDCloseBox(fd: fd)
         self.queue = queue
         self.callbacks = CallbackDispatcher(queue: queue)
     }
@@ -756,14 +800,13 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
         let wsResumed = writeResumed
         writeSource = nil
         writeResumed = false
-        let shouldCloseNow = (openSources == 0 && !fdClosed)
-        if shouldCloseNow { fdClosed = true }
         lock.unlock()
 
         let err = DialerError.transport("直连已取消")
         rx?.completion(nil, true, nil)
         for tx in txs { tx.completion(err) }
 
+        closeBox.markClosing(on: queue)
         if let rs {
             if !rsResumed { rs.resume() }
             rs.cancel()
@@ -772,28 +815,15 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
             if !wsResumed { ws.resume() }
             ws.cancel()
         }
-        if shouldCloseNow {
-            Darwin.close(fd)
-        }
-    }
-
-    private func sourceCancelled() {
-        lock.lock()
-        openSources = max(0, openSources - 1)
-        let shouldClose = (closed && openSources == 0 && !fdClosed)
-        if shouldClose { fdClosed = true }
-        lock.unlock()
-        if shouldClose {
-            Darwin.close(fd)
-        }
     }
 
     private func ensureReadSourceLocked() -> DispatchSourceRead {
         if let rs = readSource { return rs }
         let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        openSources += 1
+        let box = closeBox
+        box.addSource()
         rs.setEventHandler { [weak self] in self?.tryRead() }
-        rs.setCancelHandler { [weak self] in self?.sourceCancelled() }
+        rs.setCancelHandler { box.sourceCancelled() }
         readSource = rs
         readResumed = false
         return rs
@@ -802,9 +832,10 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
     private func ensureWriteSourceLocked() -> DispatchSourceWrite {
         if let ws = writeSource { return ws }
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
-        openSources += 1
+        let box = closeBox
+        box.addSource()
         ws.setEventHandler { [weak self] in self?.drainWrites() }
-        ws.setCancelHandler { [weak self] in self?.sourceCancelled() }
+        ws.setCancelHandler { box.sourceCancelled() }
         writeSource = ws
         writeResumed = false
         return ws
@@ -1046,6 +1077,7 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     deinit {
+        close()
         recvBuf.deallocate()
     }
 
@@ -1161,8 +1193,8 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 recvfrom(fd, recvBuf, Self.recvBufCapacity, 0, sa, &fromLen)
             }
         }
-        guard n > 0 else { return nil }
-        return (Data(bytes: recvBuf, count: n), formatAddress(from))
+        guard n >= 0 else { return nil }
+        return (n > 0 ? Data(bytes: recvBuf, count: n) : Data(), formatAddress(from))
     }
 
     func startReceiving(
@@ -1188,8 +1220,8 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
                         recvfrom(fdValue, self.recvBuf, Self.recvBufCapacity, MSG_DONTWAIT, sa, &fromLen)
                     }
                 }
-                if n > 0 {
-                    let pkt = Data(bytes: self.recvBuf, count: n)
+                if n >= 0 {
+                    let pkt = n > 0 ? Data(bytes: self.recvBuf, count: n) : Data()
                     let addr = self.formatAddress(from)
                     handler((pkt, addr))
                 } else if errno == EINTR {

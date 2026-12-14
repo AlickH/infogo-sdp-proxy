@@ -28,10 +28,14 @@ enum RejectResponder {
         guard (b[0] >> 4) == 4 else { return nil }
         let ihl = Int(b[0] & 0x0F) * 4
         guard ihl >= 20, count >= ihl else { return nil }
+        let fragOffset = (UInt16(b[6] & 0x1F) << 8) | UInt16(b[7])
+        guard fragOffset == 0 else { return nil }
+        let ipTotalLen = min(count, (Int(b[2]) << 8) | Int(b[3]))
+        guard ipTotalLen >= ihl else { return nil }
 
         switch b[9] {
-        case 6:  return tcpReset(b, count: count, ihl: ihl)
-        case 17: return icmpPortUnreachable(b, count: count, ihl: ihl)
+        case 6:  return tcpReset(b, ipTotalLen: ipTotalLen, ihl: ihl)
+        case 17: return icmpPortUnreachable(b, count: ipTotalLen, ihl: ihl)
         default: return nil
         }
     }
@@ -39,8 +43,8 @@ enum RejectResponder {
     // MARK: - TCP RST
 
     /// 构造 TCP RST（单次 Data(count: 40) 就地写入，零中间数组分配）。
-    private static func tcpReset(_ b: UnsafePointer<UInt8>, count: Int, ihl: Int) -> Data? {
-        guard count >= ihl + 20 else { return nil }
+    private static func tcpReset(_ b: UnsafePointer<UInt8>, ipTotalLen: Int, ihl: Int) -> Data? {
+        guard ipTotalLen >= ihl + 20 else { return nil }
         let tcp = ihl
 
         let srcPort0 = b[tcp], srcPort1 = b[tcp + 1]
@@ -49,7 +53,9 @@ enum RejectResponder {
         let ack = be32(b, tcp + 8)
         let dataOffset = Int(b[tcp + 12] >> 4) * 4
         let flags = b[tcp + 13]
-        let payloadLen = count - ihl - max(dataOffset, 20)
+        guard (flags & 0x04) == 0 else { return nil }
+        guard dataOffset >= 20, ihl + dataOffset <= ipTotalLen else { return nil }
+        let payloadLen = ipTotalLen - ihl - dataOffset
 
         let hasAck = (flags & 0x10) != 0
         // RFC 793：有 ACK 的包，RST 从 ACK 字段取序号，不置 ACK 标志；
@@ -183,7 +189,9 @@ enum RejectResponder {
         let ack = be32(b, t + 8)
         let dataOffset = Int(b[t + 12] >> 4) * 4
         let flags = b[t + 13]
-        let payloadLen = total - t - max(dataOffset, 20)
+        guard (flags & 0x04) == 0 else { return nil }
+        guard dataOffset >= 20, t + dataOffset <= total else { return nil }
+        let payloadLen = total - t - dataOffset
 
         let hasAck = (flags & 0x10) != 0
         let syn = (flags & 0x02) != 0
@@ -407,6 +415,12 @@ final class RejectAutoDropTracker: @unchecked Sendable {
             let count = stamps.count
             if hitsByHost.count > Self.maxHosts {
                 hitsByHost = hitsByHost.filter { ($0.value.last ?? 0) >= cutoff }
+                if hitsByHost.count > Self.maxHosts {
+                    let keep = hitsByHost
+                        .sorted { ($0.value.last ?? 0) > ($1.value.last ?? 0) }
+                        .prefix(Self.maxHosts / 2)
+                    hitsByHost = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+                }
             }
             lock.unlock()
             return count >= Self.threshold ? .drop : requested

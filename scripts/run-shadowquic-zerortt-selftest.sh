@@ -105,7 +105,7 @@ trap stop_server EXIT
 
 run_probe() {
     local phase="$1" expect="$2" log="$3" dir="$4"
-    SDP_SHADOWQUIC_SESSION_DIR="$dir" \
+    FLAME_SHADOWQUIC_SESSION_DIR="$dir" \
     SQ_PHASE="$phase" SQ_EXPECT_EARLY="$expect" \
         "$D/probe" 127.0.0.1 "$QUIC_PORT" alice s3cret \
         127.0.0.1 "$ECHO_PORT" 8192 | tee "$log"

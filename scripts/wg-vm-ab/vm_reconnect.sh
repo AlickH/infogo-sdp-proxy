@@ -54,7 +54,7 @@ dump_state() {
   echo "  status=$(status)"
   netstat -rn -f inet | grep '^10\.66' | head -2
   pgrep -f 'SDPNE.appex/Contents/MacOS/SDPNE' >/dev/null && echo "  NE 进程在" || echo "  NE 进程不在"
-  tail -5 "$G/sdpne.log" 2>/dev/null | sed 's/^/  log: /'
+  tail -5 "$G/flame-ne.log" 2>/dev/null | sed 's/^/  log: /'
 }
 
 fail=0

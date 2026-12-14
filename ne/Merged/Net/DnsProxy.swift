@@ -104,7 +104,7 @@ final class FakeIPPool: @unchecked Sendable {
 
     /// 持久化文件：扩展重启后仍能识别应用缓存的假 IP。
     private let fileURL: URL?
-    private let saveQueue = DispatchQueue(label: "com.alick.sdp.fakeip.save")
+    private let saveQueue = DispatchQueue(label: "com.alick.flame.fakeip.save")
     private var saveScheduled = false
     private var dirty = false
     /// 用量告警只记一次，避免池接近满时每条查询都写盘。
@@ -193,7 +193,9 @@ final class FakeIPPool: @unchecked Sendable {
                 if !warnedUsage, byFakeIPv4.count * 5 >= Int(poolCapacity) * 4 {
                     warnedUsage = true
                     let used = byFakeIPv4.count
-                    Diag.log("dns", "假 IP 池用量 \(used)/\(poolCapacity)（≥80%）；池满后将启用 O(1) LRU 淘汰")
+                    let msg = "假 IP 池用量 \(used)/\(poolCapacity)（≥80%）；池满后将启用 O(1) LRU 淘汰"
+                    Diag.log(.warning, "dns", msg)
+                    EventLog.record(category: "dns", severity: "warning", title: "Fake-IP 池高水位", detail: msg)
                 }
                 markDirtyLocked()
                 return assigned
@@ -227,7 +229,10 @@ final class FakeIPPool: @unchecked Sendable {
             return reused.ip
         }
 
-        Diag.log("dns", "假 IP 池已满且尾部 \(steps) 个地址均在活跃使用，拒绝为 \(key) 分配")
+        Diag.logRateLimited(.warning, "dns", key: "fakeip-full-v4", window: 30,
+                            "假 IP 池已满且尾部 \(steps) 个地址均在活跃使用，拒绝为 \(key) 分配")
+        EventLog.record(category: "dns", severity: "error", title: "Fake-IP 池耗尽",
+                        detail: "尾部 \(steps) 个地址均在活跃使用")
         return nil
     }
 
@@ -889,6 +894,13 @@ final class DnsProxy: @unchecked Sendable {
         DoQConnectionPool.shared.closeAll()
     }
 
+    private static func rejectResponse(for query: Data, qtype: UInt16) -> Data? {
+        if qtype == 1 {
+            return DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10)
+        }
+        return DnsMessage.noDataResponse(query)
+    }
+
     private func deliverUpstreamResponse(_ response: Data,
                                          query: Data,
                                          domain: String,
@@ -897,8 +909,9 @@ final class DnsProxy: @unchecked Sendable {
                                          completion: @escaping @Sendable (Data?) -> Void) {
         noteResult(success: true, domain: domain)
         if decision == .reject {
-            if let null = DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10) {
-                Diag.log("dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
+            let qt = DnsMessage.parseQuestion(query)?.qtype ?? 1
+            if let null = Self.rejectResponse(for: query, qtype: qt) {
+                Diag.log(.verbose, "dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
                 completion(null)
                 return
             }
@@ -906,7 +919,7 @@ final class DnsProxy: @unchecked Sendable {
         let answers = DnsMessage.parseAnswers(response)
         let realIPs = answers.map(\.ip)
         if !realIPs.isEmpty {
-            Diag.log("dns", "\(domain) → \(realIPs.joined(separator: ","))")
+            Diag.log(.verbose, "dns", "\(domain) → \(realIPs.joined(separator: ","))")
         }
         if wantsFake, !realIPs.isEmpty {
             guard let fake = pool.allocate(domain: domain) else {
@@ -915,11 +928,11 @@ final class DnsProxy: @unchecked Sendable {
             }
             pool.setRealIPs(domain: domain, ips: realIPs)
             if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
-                Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (真实 \(realIPs.first ?? "?"))")
+                Diag.log(.verbose, "dns", "\(domain) ⇒ 假IP \(fake) (真实 \(realIPs.first ?? "?"))")
                 completion(fakeResp)
                 return
             }
-            Diag.log("dns", "\(domain) 改写失败，回原始响应")
+            Diag.log(.warning, "dns", "\(domain) 改写失败，回原始响应")
         }
         completion(response)
     }
@@ -1000,6 +1013,7 @@ final class DnsProxy: @unchecked Sendable {
         fallbackFilter = filter
         self.geoipIsCN = geoipIsCN
         fallbackLock.unlock()
+        responseCache.clear()
     }
 
     private func fallbackSnapshot()
@@ -1030,7 +1044,10 @@ final class DnsProxy: @unchecked Sendable {
                                   completion: @escaping @Sendable (Data?) -> Void) {
         let servers = fallbackSnapshot().servers
         guard !servers.isEmpty else { completion(nil); return }
-        let deadline = max(1, Int(ceil(queryDeadline)))
+        upstreamsLock.lock()
+        let deadlineSec = queryDeadline
+        upstreamsLock.unlock()
+        let deadline = max(1, Int(ceil(deadlineSec)))
         @Sendable func tryIndex(_ idx: Int) {
             guard idx < servers.count else {
                 Diag.log("dns", "fallback 全部失败，保留主应答（域名 \(domain)）")
@@ -1058,6 +1075,7 @@ final class DnsProxy: @unchecked Sendable {
 
     func setPolicy(_ policy: DNSPolicy?) {
         policyLock.lock(); self.policy = policy; policyLock.unlock()
+        responseCache.clear()
     }
 
     private func policyServers(for domain: String) -> [String]? {
@@ -1126,7 +1144,9 @@ final class DnsProxy: @unchecked Sendable {
         if n >= Self.failureThreshold {
             // 只触发一次：把计数清零，避免反复回调
             failureLock.lock(); consecutiveFailures = 0; failureLock.unlock()
-            Diag.log("dns", "连续 \(n) 次上游失败，熔断：退回系统 DNS")
+            let msg = "连续 \(n) 次上游失败，熔断：退回系统 DNS（最后域名 \(domain)）"
+            Diag.log(.warning, "dns", msg)
+            EventLog.record(category: "dns", severity: "warning", title: "DNS 上游熔断", detail: msg)
             onCircuitBreak?("连续 \(n) 次上游失败（最后域名 \(domain)）")
         }
     }
@@ -1145,16 +1165,21 @@ final class DnsProxy: @unchecked Sendable {
 
     func setHosts(_ entries: [(host: String, value: String)], readEtcHosts: Bool) {
         hostsResolver.configure(entries: entries, readEtcHosts: readEtcHosts)
+        responseCache.clear()
     }
 
     func setUpstreams(_ list: [String]) {
         guard !list.isEmpty else { return }
         upstreamsLock.lock()
+        let changed = (upstreams != list)
         upstreams = list
         usableUpstreams = nil
         upstreamsCheckedAt = nil
         healthRefreshScheduled = false
         upstreamsLock.unlock()
+        if changed {
+            responseCache.clear()
+        }
         Diag.log("dns", "上游改为 \(list.joined(separator: ","))")
     }
 
@@ -1165,7 +1190,7 @@ final class DnsProxy: @unchecked Sendable {
 
         // MagicDNS 优先：名字属于某个引擎的 zone 时由引擎回答真实地址。
         if let magicAnswer, let answer = magicAnswer(query) {
-            Diag.log("dns", "MagicDNS 命中 \(domain)")
+            Diag.log(.verbose, "dns", "MagicDNS 命中 \(domain)")
             completion(answer)
             return true
         }
@@ -1175,7 +1200,7 @@ final class DnsProxy: @unchecked Sendable {
         // 其它 SvcParam（h3 提示等）一并丢掉——MITM 本来就会阻断 QUIC。
         if qtype == 65, shouldStripECH(domain),
            let nodata = DnsMessage.noDataResponse(query) {
-            Diag.log("dns", "\(domain) HTTPS → NODATA（MITM 解密名单，剥离 ECH）")
+            Diag.log(.verbose, "dns", "\(domain) HTTPS → NODATA（MITM 解密名单，剥离 ECH）")
             completion(nodata)
             return true
         }
@@ -1184,20 +1209,27 @@ final class DnsProxy: @unchecked Sendable {
         let hostHit = hostsResolver.lookup(domain)
         let decision = decide?(domain, nil) ?? .pass
 
+        if decision == .reject,
+           let rejected = Self.rejectResponse(for: query, qtype: qtype) {
+            Diag.log(.verbose, "dns", "\(domain) (qtype=\(qtype)) ⇒ 已拦截")
+            completion(rejected)
+            return true
+        }
+
         let forceRealIP = isAlwaysRealIP(domain)
         let mitmListed = isMITMListed(domain)
         let isProxyDecision = (decision == .proxy || decision == .proxyFast)
 
         if case .ipv4(let ips) = hostHit, let firstIP = ips.first {
             if qtype == 28, let nodata = DnsMessage.noDataResponse(query) {
-                Diag.log("dns", "\(domain) AAAA → NODATA（Hosts 仅 IPv4）")
+                Diag.log(.verbose, "dns", "\(domain) AAAA → NODATA（Hosts 仅 IPv4）")
                 completion(nodata)
                 return true
             }
             if qtype == 1 {
                 if decision == .reject,
                    let null = DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10) {
-                    Diag.log("dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
+                    Diag.log(.verbose, "dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
                     completion(null)
                     return true
                 }
@@ -1205,13 +1237,13 @@ final class DnsProxy: @unchecked Sendable {
                    !forceRealIP, let fake = pool.allocate(domain: domain) {
                     pool.setRealIPs(domain: domain, ips: ips)
                     if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
-                        Diag.log("dns", "Hosts 命中 \(domain) ⇒ 假IP \(fake) (真实 \(firstIP))")
+                        Diag.log(.verbose, "dns", "Hosts 命中 \(domain) ⇒ 假IP \(fake) (真实 \(firstIP))")
                         completion(fakeResp)
                         return true
                     }
                 }
                 if let resp = DnsMessage.rewriteARecord(query, ip: firstIP, ttl: 60) {
-                    Diag.log("dns", "Hosts 命中 \(domain) → \(ips.joined(separator: ","))")
+                    Diag.log(.verbose, "dns", "Hosts 命中 \(domain) → \(ips.joined(separator: ","))")
                     completion(resp)
                     return true
                 }
@@ -1240,19 +1272,19 @@ final class DnsProxy: @unchecked Sendable {
         // 名单内的连接必须走 A 记录的假 IP 进隧道再判出口、再解密。
         if qtype == 28, mitmListed,
            let nodata = DnsMessage.noDataResponse(query) {
-            Diag.log("dns", "\(domain) AAAA → NODATA（MITM 解密名单）")
+            Diag.log(.verbose, "dns", "\(domain) AAAA → NODATA（MITM 解密名单）")
             completion(nodata)
             return true
         }
         if qtype == 28, isIPv6ExplicitlyDisabled,
            let nodata = DnsMessage.noDataResponse(query) {
-            Diag.log("dns", "\(domain) AAAA → NODATA（ipv6=false）")
+            Diag.log(.verbose, "dns", "\(domain) AAAA → NODATA（ipv6=false）")
             completion(nodata)
             return true
         }
         if (qtype == 64 || qtype == 65), !isAllowDNSSVCB, isProxyDecision, !forceRealIP,
            let nodata = DnsMessage.noDataResponse(query) {
-            Diag.log("dns", "\(domain) TYPE\(qtype) → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
+            Diag.log(.verbose, "dns", "\(domain) TYPE\(qtype) → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
             completion(nodata)
             return true
         }
@@ -1264,12 +1296,12 @@ final class DnsProxy: @unchecked Sendable {
                     completion(nil)
                     return true
                 }
-                Diag.log("dns", "\(domain) AAAA ⇒ 假IPv6 \(IPv6Prefix.string(fake6))")
+                Diag.log(.verbose, "dns", "\(domain) AAAA ⇒ 假IPv6 \(IPv6Prefix.string(fake6))")
                 completion(fakeResp)
                 return true
             }
             if let nodata = DnsMessage.noDataResponse(query) {
-                Diag.log("dns", "\(domain) AAAA → NODATA（代理域仅 IPv4 fake-IP）")
+                Diag.log(.verbose, "dns", "\(domain) AAAA → NODATA（代理域仅 IPv4 fake-IP）")
                 completion(nodata)
                 return true
             }
@@ -1281,7 +1313,7 @@ final class DnsProxy: @unchecked Sendable {
                 completion(nil)
                 return true
             }
-            Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (直发，跳过上游)")
+            Diag.log(.verbose, "dns", "\(domain) ⇒ 假IP \(fake) (直发，跳过上游)")
             completion(fakeResp)
             return true
         }
@@ -1340,7 +1372,10 @@ final class DnsProxy: @unchecked Sendable {
         // 兜底计时器：无论上游发生什么，2 秒后必有结果回给应用。
         // 回 nil 让调用方构造 SERVFAIL —— 明确失败远好过无限等待。
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
-        timer.schedule(deadline: .now() + queryDeadline)
+        upstreamsLock.lock()
+        let deadlineSec = queryDeadline
+        upstreamsLock.unlock()
+        timer.schedule(deadline: .now() + deadlineSec)
         timer.setEventHandler { [weak self] in
             guard once.claim() else { return }
             Diag.log("dns", "查询超时 \(domain)")
@@ -1516,15 +1551,22 @@ final class DnsProxy: @unchecked Sendable {
     /// 这一版不阻塞任何队列：每个上游一个 global 任务，谁先回来用谁，
     /// 用过的令牌保证只回调一次。
     func setFallbackPhysical(_ enabled: Bool, servers: [String]) {
+        let filtered = servers.filter { !$0.hasPrefix("198.18.") }
+        upstreamsLock.lock()
         fallbackPhysical = enabled
-        physicalUpstreams = servers.filter { !$0.hasPrefix("198.18.") }
-        Diag.log("dns", "物理 DNS 回落 \(enabled ? "开启" : "关闭")（\(physicalUpstreams.count) 个服务器）")
+        physicalUpstreams = filtered
+        upstreamsLock.unlock()
+        Diag.log("dns", "物理 DNS 回落 \(enabled ? "开启" : "关闭")（\(filtered.count) 个服务器）")
     }
 
     func setTiming(deadline: TimeInterval?, cooldown: TimeInterval?) {
+        upstreamsLock.lock()
         if let deadline, deadline > 0.2 { queryDeadline = deadline }
         if let cooldown, cooldown > 1 { upstreamCooldownSeconds = cooldown }
-        Diag.log("dns", "DNS 时间参数 deadline=\(queryDeadline)s cooldown=\(upstreamCooldownSeconds)s")
+        let d = queryDeadline
+        let c = upstreamCooldownSeconds
+        upstreamsLock.unlock()
+        Diag.log("dns", "DNS 时间参数 deadline=\(d)s cooldown=\(c)s")
     }
 
     private func upstreamAllowed(_ server: String) -> Bool {
@@ -1534,6 +1576,9 @@ final class DnsProxy: @unchecked Sendable {
     }
 
     private func noteUpstream(_ server: String, success: Bool, domain: String) {
+        upstreamsLock.lock()
+        let cooldownSec = upstreamCooldownSeconds
+        upstreamsLock.unlock()
         cooldownLock.lock()
         if success {
             upstreamCooldown.removeValue(forKey: server)
@@ -1543,10 +1588,10 @@ final class DnsProxy: @unchecked Sendable {
             // 单次偶发超时/丢包（常见于 Wi-Fi 或热点抖动）不立即进入 30s 冷却，
             // 避免把两个健康上游同时打入冷却引发连锁断流；连续失败 ≥2 次再冷却。
             if failures >= 2 {
-                let until = Date().addingTimeInterval(upstreamCooldownSeconds)
+                let until = Date().addingTimeInterval(cooldownSec)
                 upstreamCooldown[server] = (failures, until)
                 cooldownLock.unlock()
-                Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(upstreamCooldownSeconds))s（域名 \(domain)）")
+                Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(cooldownSec))s（域名 \(domain)）")
             } else {
                 upstreamCooldown[server] = (failures, .distantPast)
                 cooldownLock.unlock()
@@ -1584,9 +1629,15 @@ final class DnsProxy: @unchecked Sendable {
                 Diag.log("dns", "全部上游冷却中，半开探测 \(probe)（域名 \(domain)）")
             }
         }
-        if targets.isEmpty, fallbackPhysical, !physicalUpstreams.isEmpty {
-            targets = physicalUpstreams
-            Diag.log("dns", "无可用加密上游，回落物理 DNS（域名 \(domain)）")
+        if targets.isEmpty {
+            upstreamsLock.lock()
+            let usePhysical = fallbackPhysical
+            let phys = physicalUpstreams
+            upstreamsLock.unlock()
+            if usePhysical, !phys.isEmpty {
+                targets = phys
+                Diag.log("dns", "无可用加密上游，回落物理 DNS（域名 \(domain)）")
+            }
         }
         guard !targets.isEmpty else { completion(nil); return }
 
@@ -1601,7 +1652,10 @@ final class DnsProxy: @unchecked Sendable {
             }
         }
         let once = Once()
-        let timeoutSec = max(1, Int(ceil(queryDeadline)))
+        upstreamsLock.lock()
+        let deadlineSec = queryDeadline
+        upstreamsLock.unlock()
+        let timeoutSec = max(1, Int(ceil(deadlineSec)))
         let pending = PendingCounter(targets.count)
         let markOneFailed: @Sendable () -> Void = {
             if pending.decrementAndIsZero(), once.claim() {
@@ -1634,7 +1688,7 @@ final class DnsProxy: @unchecked Sendable {
             }
         }
         // 兜底：若某个上游回调异常未触发，仍保证最终结束 singleflight
-        DispatchQueue.global().asyncAfter(deadline: .now() + queryDeadline + 0.5) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + deadlineSec + 0.5) {
             guard once.claim() else { return }
             completion(nil)
         }
@@ -1868,6 +1922,13 @@ final class DnsProxy: @unchecked Sendable {
         options.idleTimeout = max(2_000, timeout * 1_000)
         sec_protocol_options_set_tls_server_name(
             options.securityProtocolOptions, host)
+        if DnsProxy.encryptedDNSSkipCertVerification {
+            sec_protocol_options_set_verify_block(
+                options.securityProtocolOptions,
+                { _, _, complete in complete(true) },
+                DispatchQueue.global(qos: .utility)
+            )
+        }
         let params = NWParameters(quic: options)
         params.requiredInterface = iface
         let conn = NWConnection(host: NWEndpoint.Host(address),
@@ -1996,7 +2057,7 @@ final class DnsProxy: @unchecked Sendable {
         let params = NWParameters.udp
         params.requiredInterface = iface
         let conn = NWConnection(host: NWEndpoint.Host(server), port: 53, using: params)
-        let q = DispatchQueue(label: "com.alick.sdp.dns.udp.\(server)", qos: .userInitiated)
+        let q = DispatchQueue(label: "com.alick.flame.dns.udp.\(server)", qos: .userInitiated)
         let once = Once()
         let timer = DispatchSource.makeTimerSource(queue: q)
         let retryTimer = DispatchSource.makeTimerSource(queue: q)
@@ -2071,7 +2132,7 @@ final class DnsProxy: @unchecked Sendable {
         let params = NWParameters(tls: nil, tcp: tcp)
         params.requiredInterface = iface
         let conn = NWConnection(host: NWEndpoint.Host(server), port: 53, using: params)
-        let q = DispatchQueue(label: "com.alick.sdp.dns.tcp.\(server)", qos: .userInitiated)
+        let q = DispatchQueue(label: "com.alick.flame.dns.tcp.\(server)", qos: .userInitiated)
         let once = Once()
         let timer = DispatchSource.makeTimerSource(queue: q)
         timer.schedule(deadline: .now() + timeout)
@@ -2428,7 +2489,7 @@ final class DoHConnectionPool: @unchecked Sendable {
         let host: String
         let port: NWEndpoint.Port
         let iface: NWInterface
-        let queue = DispatchQueue(label: "com.alick.sdp.doh.h1", qos: .userInitiated)
+        let queue = DispatchQueue(label: "com.alick.flame.doh.h1", qos: .userInitiated)
         private var conn: NWConnection?
         private var ready = false
         private var closed = false
@@ -2739,7 +2800,7 @@ final class DoQConnectionPool: @unchecked Sendable {
     private let lock = NSLock()
     private var bootstrapCache: [String: (ip: String, expiresAt: Date)] = [:]
     private var groups: [String: (group: NWConnectionGroup, lastUsed: Date)] = [:]
-    private let queue = DispatchQueue(label: "com.alick.sdp.dns.doq", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.alick.flame.dns.doq", qos: .userInitiated)
 
     func queryAsync(server: String, query: Data, timeout: TimeInterval,
                     completion: @escaping @Sendable (Data?) -> Void) {

@@ -535,7 +535,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     private let client: BoringTLSClient
     private let options: TLSMirrorClientOptions
     private let queue: DispatchQueue
-    private let work = DispatchQueue(label: "sdp.tlsmirror", qos: .userInitiated)
+    private let work = DispatchQueue(label: "com.alick.flame.tlsmirror", qos: .userInitiated)
 
     private let failureLock = NSLock()
     private var failureHandler: ((Error) -> Void)?

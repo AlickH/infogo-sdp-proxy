@@ -45,7 +45,7 @@ final class SnapshotTour: ObservableObject {
 
     func start() {
         #if !DEBUG
-        guard ProcessInfo.processInfo.environment["SDP_SNAPSHOT_TOUR"] == "1" else { return }
+        guard ProcessInfo.processInfo.environment["FLAME_SNAPSHOT_TOUR"] == "1" else { return }
         #endif
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in

@@ -1733,7 +1733,7 @@ struct CapturePane: View {
     private func exportHAR() {
         guard !exportingHAR, let dir = sessionDirectory, !records.isEmpty else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "sdp-capture-\(sessionName).har"
+        panel.nameFieldStringValue = "flame-capture-\(sessionName).har"
         panel.allowedContentTypes = []
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }

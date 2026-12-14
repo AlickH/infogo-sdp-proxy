@@ -30,7 +30,7 @@ clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
 
 echo "==> 编译 QuickJS"
 QJS_OBJS=()
-for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
+for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c flame_js.c; do
   o="$D/qjs-${f%.c}.o"
   clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$o"
   QJS_OBJS+=("$o")

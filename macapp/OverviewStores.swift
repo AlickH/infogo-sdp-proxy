@@ -460,12 +460,12 @@ final class OverviewProbeStore {
     private(set) var selectedLatencyIDs: Set<String> = []
     private(set) var selectedAvailabilityIDs: Set<String> = []
 
-    private static let latencyOrderKey = "sdp.overview.latencyOrder"
-    private static let latencySelectionKey = "sdp.overview.latencySelection"
-    private static let availabilityOrderKey = "sdp.overview.availabilityOrder"
-    private static let availabilitySelectionKey = "sdp.overview.availabilitySelection"
-    private static let domesticIPSourceKey = "sdp.overview.domesticIPSource"
-    private static let globalIPSourceKey = "sdp.overview.globalIPSource"
+    private static let latencyOrderKey = "flame.overview.latencyOrder"
+    private static let latencySelectionKey = "flame.overview.latencySelection"
+    private static let availabilityOrderKey = "flame.overview.availabilityOrder"
+    private static let availabilitySelectionKey = "flame.overview.availabilitySelection"
+    private static let domesticIPSourceKey = "flame.overview.domesticIPSource"
+    private static let globalIPSourceKey = "flame.overview.globalIPSource"
 
     @ObservationIgnored private var isProbingLatency = false
     @ObservationIgnored private var isProbingAvailability = false
@@ -1441,7 +1441,7 @@ final class OverviewCardLayoutStore {
         var isVisible: Bool
     }
 
-    private static let storageKey = "sdp.overview.cardLayout"
+    private static let storageKey = "flame.overview.cardLayout"
     var items: [CardItem]
 
     var visibleCards: [OverviewCardID] {

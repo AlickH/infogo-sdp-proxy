@@ -37,7 +37,7 @@ cp "$BASE/profiles-e2e.json" "$DATA/profiles.json"
 cp "$BASE/profile-e2e.yaml" "$DATA/profiles/e2e.yaml"
 cp "$BASE/profile-e2e.yaml" "$DATA/profile.yaml"
 rm -f "$DATA/secrets.json" "$G/fakeip.json" "$DATA/fakeip.json"
-[ -f "$G/sdpne.log" ] && mv "$G/sdpne.log" "$G/sdpne.log.prev"
+[ -f "$G/flame-ne.log" ] && mv "$G/flame-ne.log" "$G/flame-ne.log.prev"
 [ -f "$G/app.log" ] && mv "$G/app.log" "$G/app.log.prev"
 cat "$DATA/profile.yaml"
 

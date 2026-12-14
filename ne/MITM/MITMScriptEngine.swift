@@ -3,7 +3,7 @@ import Foundation
 /// MITM 脚本引擎（QuickJS）的 Swift 封装。
 ///
 /// 请求/响应脚本各用一个独立 runtime：脚本之间不共享全局状态，互不污染。
-/// 所有调用走一条串行队列；引擎内部有内存上限与 CPU 时限（见 sdp_js.c）。
+/// 所有调用走一条串行队列；引擎内部有内存上限与 CPU 时限（见 flame_js.c）。
 /// 初始化失败/脚本报错时返回 nil，调用方保持原请求/响应不变（fail-open，
 /// 但会记一条日志，不做静默）。
 final class MITMScriptEngine: @unchecked Sendable {
@@ -25,8 +25,8 @@ final class MITMScriptEngine: @unchecked Sendable {
         var body: String? = nil
     }
 
-    private let requestQueue = DispatchQueue(label: "com.alick.sdp.mitm.script.req")
-    private let responseQueue = DispatchQueue(label: "com.alick.sdp.mitm.script.resp")
+    private let requestQueue = DispatchQueue(label: "com.alick.flame.mitm.script.req")
+    private let responseQueue = DispatchQueue(label: "com.alick.flame.mitm.script.resp")
     private var requestRuntime: OpaquePointer?
     private var responseRuntime: OpaquePointer?
     private let log: @Sendable (String) -> Void
@@ -43,8 +43,8 @@ final class MITMScriptEngine: @unchecked Sendable {
     }
 
     deinit {
-        if let requestRuntime { SDPJSFree(requestRuntime) }
-        if let responseRuntime { SDPJSFree(responseRuntime) }
+        if let requestRuntime { FlameJSFree(requestRuntime) }
+        if let responseRuntime { FlameJSFree(responseRuntime) }
     }
 
     var isActive: Bool {
@@ -194,10 +194,10 @@ final class MITMScriptEngine: @unchecked Sendable {
     private static func makeRuntime(_ source: String, name: String,
                                     log: (String) -> Void) -> OpaquePointer? {
         var error: UnsafeMutablePointer<CChar>?
-        let runtime = SDPJSCreate(source, 8 * 1024 * 1024, 0.1, &error)
+        let runtime = FlameJSCreate(source, 8 * 1024 * 1024, 0.1, &error)
         if let runtime { return runtime }
         let message = error.map { value -> String in
-            defer { SDPJSFreeString(value) }
+            defer { FlameJSFreeString(value) }
             return String(cString: value)
         } ?? "unknown"
         log("MITM \(name)脚本加载失败：\(message)")
@@ -214,15 +214,15 @@ final class MITMScriptEngine: @unchecked Sendable {
             return nil
         }
         var error: UnsafeMutablePointer<CChar>?
-        guard let raw = SDPJSCallJSON(runtime, function, text, &error) else {
+        guard let raw = FlameJSCallJSON(runtime, function, text, &error) else {
             let message = error.map { value -> String in
-                defer { SDPJSFreeString(value) }
+                defer { FlameJSFreeString(value) }
                 return String(cString: value)
             } ?? "unknown"
             log("MITM 脚本 \(function) 执行失败：\(message)")
             return nil
         }
-        defer { SDPJSFreeString(raw) }
+        defer { FlameJSFreeString(raw) }
         let output = String(cString: raw)
         guard let data = output.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data)

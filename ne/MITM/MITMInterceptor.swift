@@ -384,7 +384,13 @@ extension ProxyStream {
                     }
                 }
             },
-            closeWrite: { self.finishSend() },
+            // HTTP/1.1 TLS 上游（BoringTLSStream）不能在请求体发完时发 close_notify，
+            // 否则 nginx/Envoy/Cloudflare 等服务端会直接中止连接丢弃响应。
+            closeWrite: {
+                if !(self is BoringTLSStream) {
+                    self.finishSend()
+                }
+            },
             cancel: { self.cancel() })
     }
 }

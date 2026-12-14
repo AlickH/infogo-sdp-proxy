@@ -158,6 +158,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// 对公网目标自动绑定物理网卡，避免 TUN 模式下 QUIC UDP 报文回环进 `utun`。
     nonisolated(unsafe) static var defaultPhysicalInterface: (@Sendable () -> NWInterface?)?
     nonisolated(unsafe) static var defaultPhysicalInterfaceIndex: (@Sendable () -> UInt32)?
+    /// 可选协议级异常诊断回调（由 NE 主控挂接，独立单测默认 nil 零开销）。
+    nonisolated(unsafe) static var diagnosticSink: (@Sendable (_ stage: String, _ message: String) -> Void)?
     enum State {
         case idle
         case connecting
@@ -2534,9 +2536,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
                               level: space.encryptionLevel)
         case .stream(let id, let offset, let fin, let data):
             handleStreamFrame(id: id, offset: offset, fin: fin, data: data)
-        case .resetStream(let id, _, let finalSize):
+        case .resetStream(let id, let appErr, let finalSize):
+            if appErr != 0 {
+                Self.diagnosticSink?("quic_reset", "stream=\(id) appErr=\(appErr) finalSize=\(finalSize)")
+            }
             handleResetStream(id: id, finalSize: finalSize)
-        case .stopSending(let id, _):
+        case .stopSending(let id, let appErr):
+            if appErr != 0 {
+                Self.diagnosticSink?("quic_stop_sending", "stream=\(id) appErr=\(appErr)")
+            }
             if let stream = streams[id] {
                 stream.sendStopped = true
                 updateSendableStream(stream)
@@ -2603,6 +2611,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case .pathChallenge(let data):
             sendPathResponse(data, on: path)
         case .connectionClose(let code, let frameType, let reason):
+            if code != 0 {
+                Self.diagnosticSink?("quic_close",
+                                     "code=\(code) frame=\(frameType.map(String.init) ?? "app") reason=\(reason)")
+            }
             if frameType != nil, (0x100...0x1ff).contains(code) {
                 // RFC 9001 §4.8：传输层 CONNECTION_CLOSE 的 0x100–0x1ff 是
                 // QUIC CRYPTO_ERROR，低 8 位是 TLS alert。TLS 1.3 里服务端
@@ -4903,6 +4915,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         log("close: \(error)")
         closeFailure = error
         state = .closing
+        if code != .noError {
+            Self.diagnosticSink?("quic_error", "\(error) (code=\(code.rawValue))")
+        }
         qlog?.event("connectivity:connection_closed", [
             "reason": "\(error)", "code": code.rawValue,
         ])

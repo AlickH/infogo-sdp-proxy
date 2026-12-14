@@ -169,10 +169,10 @@ enum JLSAuth {
 // MARK: - 调试日志
 //
 // 协议层排障靠日志：认证失败时只看「握手失败」没法区分是密码、SNI 还是
-// 对端不是 JLS。SDP_JLS_LOG=/path 打开；NE/生产不设。
+// 对端不是 JLS。FLAME_JLS_LOG=/path 打开；NE/生产不设。
 enum JLSLog {
     static let handle: FileHandle? = {
-        guard let path = ProcessInfo.processInfo.environment["SDP_JLS_LOG"],
+        guard let path = ProcessInfo.processInfo.environment["FLAME_JLS_LOG"],
               !path.isEmpty else { return nil }
         if !FileManager.default.fileExists(atPath: path) {
             FileManager.default.createFile(atPath: path, contents: nil)

@@ -18,7 +18,7 @@
 ## 构建被测 App（Release，dev 签名）
 
 ```bash
-xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
+xcodebuild build -project Flame.xcodeproj -scheme Flame -configuration Release \
   -derivedDataPath build/vm-e2e/DerivedData-perf \
   CONFIGURATION_BUILD_DIR="$PWD/build/vm-e2e/Products-perf" \
   CODE_SIGN_IDENTITY=5F098431E65867A391347BB599D1EA7F5983CB8C OTHER_CODE_SIGN_FLAGS=

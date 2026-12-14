@@ -57,6 +57,6 @@ print("RESULT_JSON " + json.dumps(out, sort_keys=True))
 PYEOF
 
 echo "--- sdpne 写回/数据面日志（tail）"
-grep -aE "写回 [0-9]+ 包|数据面 in_enq|deliverBatch" "$G/sdpne.log" 2>/dev/null | tail -6
+grep -aE "写回 [0-9]+ 包|数据面 in_enq|deliverBatch" "$G/flame-ne.log" 2>/dev/null | tail -6
 echo "--- utun 路由"
 netstat -rn -f inet | grep -E "^10\.66|utun" | head -6

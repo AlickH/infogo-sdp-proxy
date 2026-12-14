@@ -72,10 +72,14 @@ extension StreamProxyEngine {
         case .reject:
             return .reject
         case .direct:
-            if let realIP, !realIP.isEmpty, !realIP.hasPrefix(FakeIPPool.networkPrefix) {
+            if let realIP, !realIP.isEmpty,
+               !realIP.hasPrefix(FakeIPPool.networkPrefix),
+               !FakeIPPool.isFakeIPv6String(realIP) {
                 return .direct(host: realIP)
             }
-            if !destination.isEmpty, !destination.hasPrefix(FakeIPPool.networkPrefix) {
+            if !destination.isEmpty,
+               !destination.hasPrefix(FakeIPPool.networkPrefix),
+               !FakeIPPool.isFakeIPv6String(destination) {
                 return .direct(host: destination)
             }
             return .reject
@@ -112,18 +116,33 @@ extension StreamProxyEngine {
                 return
             }
             icmpLock.lock()
+            if self.stopped {
+                icmpLock.unlock()
+                transport.close()
+                return
+            }
+            let won: Bool
             if icmpTransports[policy] == nil {
                 icmpTransports[policy] = transport
+                won = true
+            } else {
+                won = false
             }
             let active = icmpTransports[policy]!
             icmpLock.unlock()
-            if active !== transport {
+            if !won {
                 transport.close()
-            }
-            DispatchQueue.global(qos: .utility).async { [weak self, weak active] in
-                guard let self, let active else { return }
-                while let reply = active.receive() {
-                    self.outbound?(reply)
+            } else {
+                DispatchQueue.global(qos: .utility).async { [weak self, weak active] in
+                    guard let self, let active else { return }
+                    while let reply = active.receive() {
+                        self.outbound?(reply)
+                    }
+                    self.icmpLock.lock()
+                    if self.icmpTransports[policy] === active {
+                        self.icmpTransports.removeValue(forKey: policy)
+                    }
+                    self.icmpLock.unlock()
                 }
             }
             _ = active.send(ipPacket: packet)
@@ -334,24 +353,6 @@ extension StreamProxyEngine {
             return
         }
 
-        udpLock.lock()
-        let pending = pendingUDP.removeValue(forKey: key)
-        if stopped || pending == nil || udpFlows[key] != nil {
-            udpLock.unlock()
-            transport.close()
-            return
-        }
-        created.onClose = { [weak self, weak created] in
-            guard let self else { return }
-            self.udpLock.lock()
-            if let created, self.udpFlows[key] === created {
-                self.udpFlows.removeValue(forKey: key)
-            }
-            self.udpLock.unlock()
-        }
-        udpFlows[key] = created
-        udpLock.unlock()
-
         let reqID = RequestLog.shared.begin(
             host: displayHost,
             port: firstUDP.destinationPort,
@@ -365,6 +366,14 @@ extension StreamProxyEngine {
             country: Self.countryText(for: remoteAddress)
         )
         let isProxyFlow = effectiveIsProxy
+        created.onClose = { [weak self, weak created] in
+            guard let self else { return }
+            self.udpLock.lock()
+            if let created, self.udpFlows[key] === created {
+                self.udpFlows.removeValue(forKey: key)
+            }
+            self.udpLock.unlock()
+        }
         created.onFirstReply = {
             let rttMs = max(1, Int(Date().timeIntervalSince(flowStart) * 1000))
             RequestLog.shared.markFirstByte(reqID, milliseconds: rttMs)
@@ -386,26 +395,56 @@ extension StreamProxyEngine {
             RequestLog.shared.finish(reqID, bytesIn: down, bytesOut: up, error: err)
         }
 
+        // 先启动接收再按 FIFO 顺序排空 pending 队列，排空后再原子发布到 udpFlows[key]，
+        // 避免新到达的 UDP 包抢在首包前发出以及在回调尚未安装完时产生并发数据竞争。
         created.start()
-        for item in pending?.queued ?? [] {
-            let itemHost = udpTargetHost(policy: policy, domain: item.domain,
-                                         realIP: item.realIP, destination: item.udp.destinationString)
-            let itemTimeout = udpTimeouts.timeout(forPort: item.udp.destinationPort)
+        while true {
             udpLock.lock()
-            udpBytesUp &+= UInt64(item.udp.payload.count)
+            guard !stopped, let pending = pendingUDP[key], udpFlows[key] == nil else {
+                pendingUDP.removeValue(forKey: key)
+                udpLock.unlock()
+                created.close()
+                return
+            }
+            let batch = pending.drainQueued()
+            if batch.isEmpty {
+                pendingUDP.removeValue(forKey: key)
+                udpFlows[key] = created
+                udpLock.unlock()
+                return
+            }
             udpLock.unlock()
-            if let error = created.send(item.udp.payload,
-                                        dstIP: item.udp.destination,
-                                        dstPort: item.udp.destinationPort,
-                                        targetHost: itemHost,
-                                        realIP: item.realIP,
-                                        timeoutCandidate: itemTimeout) {
-                if effectiveIsProxy {
-                    LatencyStore.shared.recordFailure(policy, host: itemHost, asn: targetASN, isUDP: true)
+
+            for item in batch {
+                let itemHost = udpTargetHost(policy: policy, domain: item.domain,
+                                             realIP: item.realIP, destination: item.udp.destinationString)
+                let itemTimeout = udpTimeouts.timeout(forPort: item.udp.destinationPort)
+                udpLock.lock()
+                udpBytesUp &+= UInt64(item.udp.payload.count)
+                udpPacketsUp &+= 1
+                udpLock.unlock()
+                if let error = created.send(item.udp.payload,
+                                            dstIP: item.udp.destination,
+                                            dstPort: item.udp.destinationPort,
+                                            targetHost: itemHost,
+                                            realIP: item.realIP,
+                                            timeoutCandidate: itemTimeout) {
+                    let udpProto = effectiveIsProxy
+                        ? (DialerRegistry.shared.dialer(for: policy)?.protocolLabel ?? "proxy")
+                        : "direct"
+                    if effectiveIsProxy {
+                        LatencyStore.shared.recordFailure(policy, host: itemHost, asn: targetASN, isUDP: true)
+                    }
+                    ProtocolErrorMetrics.record(protocol: udpProto, stage: "udp_send", error: error.localizedDescription)
+                    Diag.logRateLimited(.warning, "proxy",
+                                        key: "udp-send|\(udpProto)|\(policy)", window: 10,
+                                        "UDP 发送失败 \(displayKey) [proto=\(udpProto) policy=\(policy)]: \(error.localizedDescription)")
+                    udpLock.lock()
+                    pendingUDP.removeValue(forKey: key)
+                    udpLock.unlock()
+                    created.close(error: error.localizedDescription)
+                    return
                 }
-                Diag.log("proxy", "UDP 发送失败 \(displayKey): \(error.localizedDescription)")
-                created.close(error: error.localizedDescription)
-                break
             }
         }
     }

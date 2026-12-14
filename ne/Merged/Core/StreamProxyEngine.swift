@@ -143,10 +143,10 @@ final class StreamProxyEngine: TunnelEngine {
 
     var udpSweep: DispatchSourceTimer?
     static let udpTransportQueue = DispatchQueue(
-        label: "sdp.udp.transport", qos: .utility)
+        label: "com.alick.flame.udp.transport", qos: .utility)
     /// 并发建流队列：各协议 `udpTransport` 可能阻塞等待握手，不能占用串行的 `udpTransportQueue`。
     static let udpSetupQueue = DispatchQueue(
-        label: "sdp.udp.setup", qos: .utility, attributes: .concurrent)
+        label: "com.alick.flame.udp.setup", qos: .utility, attributes: .concurrent)
     var outbound: ((Data) -> Void)?
     var outboundBatch: (([Data]) -> Void)?
     let lock = NSLock()
@@ -359,6 +359,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     var hevFD: Int32 = -1
     var bridgeFD: Int32 = -1
+    var socksListenFD: Int32 = -1
     var bridgeSource: DispatchSourceRead?
     var socksPort: UInt16 = 0
     /// hev 内部 SOCKS5 的随机凭据：监听仍在 127.0.0.1，但本机其它进程
@@ -490,6 +491,21 @@ final class StreamProxyEngine: TunnelEngine {
                 changed += 1
             }
         }
+        // 重建 outboundTargets，清除已移除节点的历史代理地址
+        var refreshedTargets: [String] = []
+        var seenTargets = Set<String>()
+        for node in nodes {
+            if let server = node.config["server"], !server.isEmpty {
+                let port = node.config["port"] ?? ""
+                let target = port.isEmpty ? server : "\(server):\(port)"
+                if seenTargets.insert(target).inserted { refreshedTargets.append(target) }
+            }
+            if let kcptun = node.config["kcptun-server"], !kcptun.isEmpty,
+               seenTargets.insert(kcptun).inserted {
+                refreshedTargets.append(kcptun)
+            }
+        }
+        outboundTargets = refreshedTargets
         return changed
     }
 
@@ -547,12 +563,32 @@ final class StreamProxyEngine: TunnelEngine {
         lock.lock()
         _stopped = true
         lock.unlock()
+        hevLock.lock()
+        let wasHevStarted = hevStarting && tcpStack == .hev
+        let wasLwIPDirect = tcpStack == .lwipDirect
         running = false
-        if tcpStack == .lwipDirect {
-            LwIPDirectBridge.shared.stop()
-        }
-        bridgeSource?.cancel()
+        let listenFD = socksListenFD
+        socksListenFD = -1
+        let src = bridgeSource
         bridgeSource = nil
+        let orphanBridgeFD = (src == nil) ? bridgeFD : -1
+        bridgeFD = -1
+        let orphanHevFD = wasHevStarted ? -1 : hevFD
+        if !wasHevStarted { hevFD = -1 }
+        hevLock.unlock()
+
+        if wasLwIPDirect {
+            LwIPDirectBridge.shared.stop()
+        } else if wasHevStarted {
+            hev_socks5_tunnel_quit()
+        }
+        if listenFD >= 0 {
+            shutdown(listenFD, SHUT_RDWR)
+            close(listenFD)
+        }
+        src?.cancel()
+        if orphanBridgeFD >= 0 { close(orphanBridgeFD) }
+        if orphanHevFD >= 0 { close(orphanHevFD) }
         handleLock.lock()
         upstreamFingerprints.removeAll()
         handleLock.unlock()
@@ -570,8 +606,6 @@ final class StreamProxyEngine: TunnelEngine {
         icmpTransports.removeAll()
         icmpLock.unlock()
         for transport in icmpFlows { transport.close() }
-        if hevFD >= 0 { close(hevFD); hevFD = -1 }
-        if bridgeFD >= 0 { close(bridgeFD); bridgeFD = -1 }
         Diag.log("proxy", "\(name) stopped")
     }
 

@@ -51,6 +51,23 @@ final class LocalHTTPServer: @unchecked Sendable {
         let statusJSON: @Sendable () -> Data
         let gatewayStatusJSON: @Sendable () -> Data
         let dhcpLeasesJSON: @Sendable () -> Data
+        let logsData: @Sendable () -> Data
+
+        init(
+            mappingJSON: @escaping @Sendable () -> Data,
+            mappingJSONForPort: @escaping @Sendable (Int) -> Data,
+            statusJSON: @escaping @Sendable () -> Data,
+            gatewayStatusJSON: @escaping @Sendable () -> Data,
+            dhcpLeasesJSON: @escaping @Sendable () -> Data,
+            logsData: @escaping @Sendable () -> Data = { Data() }
+        ) {
+            self.mappingJSON = mappingJSON
+            self.mappingJSONForPort = mappingJSONForPort
+            self.statusJSON = statusJSON
+            self.gatewayStatusJSON = gatewayStatusJSON
+            self.dhcpLeasesJSON = dhcpLeasesJSON
+            self.logsData = logsData
+        }
     }
 
     private let handlers: Handlers
@@ -66,7 +83,7 @@ final class LocalHTTPServer: @unchecked Sendable {
     func start() -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            fputs("FlameHelper: tcp socket failed errno=\(errno)\n", stderr)
+            HelperLog.log(.error, "http", "tcp socket failed errno=\(errno)")
             return false
         }
         var one: Int32 = 1
@@ -84,12 +101,12 @@ final class LocalHTTPServer: @unchecked Sendable {
             }
         }
         if bindRes < 0 {
-            fputs("FlameHelper: tcp bind \(FlameHelperConstants.httpPort) failed errno=\(errno)\n", stderr)
+            HelperLog.log(.error, "http", "tcp bind \(FlameHelperConstants.httpPort) failed errno=\(errno)")
             close(fd)
             return false
         }
         if listen(fd, 32) < 0 {
-            fputs("FlameHelper: tcp listen failed errno=\(errno)\n", stderr)
+            HelperLog.log(.error, "http", "tcp listen failed errno=\(errno)")
             close(fd)
             return false
         }
@@ -181,6 +198,8 @@ final class LocalHTTPServer: @unchecked Sendable {
                 writeResponse(fd: fd, status: "200 OK", body: handlers.gatewayStatusJSON())
             case "/dhcp/leases":
                 writeResponse(fd: fd, status: "200 OK", body: handlers.dhcpLeasesJSON())
+            case "/logs":
+                writeResponse(fd: fd, status: "200 OK", body: handlers.logsData(), contentType: "text/plain; charset=utf-8")
             default:
                 writeResponse(fd: fd, status: "404 Not Found", body: Data())
             }
@@ -212,8 +231,13 @@ final class LocalHTTPServer: @unchecked Sendable {
         return false
     }
 
-    private static func writeResponse(fd: Int32, status: String, body: Data) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+    private static func writeResponse(
+        fd: Int32,
+        status: String,
+        body: Data,
+        contentType: String = "application/json"
+    ) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         writeAll(fd: fd, data: Data(header.utf8))
         if !body.isEmpty {
             writeAll(fd: fd, data: body)

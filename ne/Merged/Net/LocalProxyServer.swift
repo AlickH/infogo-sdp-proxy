@@ -152,10 +152,10 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     var listeners: [NWListener] = []
-    var socksListener: NWListener?
+    var socksListeners: [NWListener] = []
     var running = false
     let lock = NSLock()
-    let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.connections")
+    let connQueue = DispatchQueue(label: "com.alick.flame.proxy.connections")
     var activeConnections = 0
     #if os(macOS)
     static let maxConnections = 1024
@@ -381,12 +381,12 @@ final class LocalProxyServer: @unchecked Sendable {
         guard running else { lock.unlock(); return }
         running = false
         let current = listeners
-        let socks = socksListener
+        let socks = socksListeners
         listeners = []
-        socksListener = nil
+        socksListeners = []
         lock.unlock()
         for listener in current { listener.cancel() }
-        socks?.cancel()
+        for listener in socks { listener.cancel() }
         Diag.log("proxy", "本地 HTTP/SOCKS5 代理已停止")
     }
 
@@ -431,15 +431,13 @@ final class LocalProxyServer: @unchecked Sendable {
                 // readHTTPHeaders 可能把紧跟头部的请求体也读进来（POST
                 // 常见：headers + body 在同一个 TCP 段）。必须先把它
                 // 原样转给上游，否则上游只收到头、body 永久丢失。
-                let headerData: Data
-                let earlyBody: Data
-                if let range = head.range(of: Self.httpHeaderSeparator) {
-                    headerData = head[..<range.upperBound]
-                    earlyBody = head[range.upperBound...]
-                } else {
-                    headerData = head
-                    earlyBody = Data()
+                guard let range = head.range(of: Self.httpHeaderSeparator) else {
+                    try? await client.send(Self.http400BadRequest)
+                    conn.cancel()
+                    return
                 }
+                let headerData = head[..<range.upperBound]
+                let earlyBody = head[range.upperBound...]
                 guard let text = String(data: headerData, encoding: .utf8) else {
                     conn.cancel(); return
                 }
@@ -493,8 +491,10 @@ final class LocalProxyServer: @unchecked Sendable {
                                                               inPort: inbound.httpPort,
                                                               localAddress: clientLocalAddr)
                     let upstream = meta.stream
-                    let head = Self.rewriteHTTPHead(lines: lines, path: req.path,
-                                                    authority: req.authority)
+                    var handedOff = false
+                    defer { if !handedOff { upstream.cancel() } }
+                    let head = Self.rewritePlainHTTPHead(lines: lines, path: req.path,
+                                                          authority: req.authority)
                     guard !head.isEmpty else {
                         try? await client.send(Self.http400BadRequest)
                         conn.cancel(); return
@@ -539,6 +539,7 @@ final class LocalProxyServer: @unchecked Sendable {
                     _ = httpTap.feedClient(Data(head.utf8))
                     if !earlyBody.isEmpty { _ = httpTap.feedClient(earlyBody) }
                     Diag.log("proxy", "[HTTP] \(method) \(req.authority)\(req.path) UA=\(ua ?? "-")")
+                    handedOff = true
                     await relayStreams(client, upstream,
                                        isProxy: meta.isProxy,
                                        groupName: meta.group,
@@ -598,6 +599,8 @@ final class LocalProxyServer: @unchecked Sendable {
                                                                       inType: "HTTP",
                                                                       inPort: inbound.httpPort,
                                                                       localAddress: clientLocalAddr)
+                            var handedOff = false
+                            defer { if !handedOff { meta.stream.cancel() } }
                             let remoteInfo = initialRemoteAndCountry(host: host, realIP: meta.realIP)
                             let reqID = RequestLog.shared.begin(
                                 host: host, port: port, rule: nil,
@@ -609,6 +612,7 @@ final class LocalProxyServer: @unchecked Sendable {
                                 country: remoteInfo.country,
                                 isLocalProxy: true)
                             backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
+                            handedOff = true
                             await relay(FDByteStream(fd: bridge.fd), meta.stream)
                             RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
                         } catch {
@@ -653,6 +657,8 @@ final class LocalProxyServer: @unchecked Sendable {
                                                           inPort: inbound.httpPort,
                                                           localAddress: clientLocalAddr)
                 let upstream = meta.stream
+                var handedOff = false
+                defer { if !handedOff { upstream.cancel() } }
                 try await client.send(Self.http200Established)
                 if !earlyBody.isEmpty {
                     try await upstream.send(earlyBody)
@@ -675,6 +681,7 @@ final class LocalProxyServer: @unchecked Sendable {
                     isLocalProxy: true)
                 backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                 let touchActivity = makeLANActivityToucher(ip: lanClientIP)
+                handedOff = true
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
@@ -903,6 +910,34 @@ final class LocalProxyServer: @unchecked Sendable {
         lanClientsLock.unlock()
     }
 
+    /// 剥离 `Connection` / `Proxy-Connection` 并强制写入 `Connection: close`，
+    /// 防止明文 HTTP Keep-Alive 第二条请求泄露 `Proxy-Authorization` 或错路由到第一个上游。
+    private static func rewritePlainHTTPHead(lines: [String], path: String,
+                                           authority: String) -> String {
+        var filtered: [String] = []
+        filtered.reserveCapacity(lines.count)
+        if let first = lines.first {
+            filtered.append(first)
+        }
+        for line in lines.dropFirst() {
+            guard !line.isEmpty else { continue }
+            if let colon = line.firstIndex(of: ":") {
+                let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if name == "connection" || name == "proxy-connection" {
+                    continue
+                }
+            }
+            filtered.append(line)
+        }
+        let rewritten = rewriteHTTPHead(lines: filtered, path: path, authority: authority)
+        guard !rewritten.isEmpty else { return "" }
+        // 注意：Swift String 中 "\r\n" 是单个 Character（grapheme cluster），不能用 dropLast(4)（会多切掉最后两个有效字符）。
+        if rewritten.hasSuffix("\r\n\r\n") {
+            return String(decoding: rewritten.utf8.dropLast(4), as: UTF8.self) + "\r\nConnection: close\r\n\r\n"
+        }
+        return rewritten + "Connection: close\r\n\r\n"
+    }
+
     func removeLANClient(ip: String) {
         lanClientsLock.lock()
         lanClients.removeValue(forKey: ip)
@@ -997,12 +1032,21 @@ func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
                 LatencyStore.shared.recordSuccess(policy, connectMs: ms)
                 LatencyStore.shared.recordFirstByte(policy, firstByteMs: ms)
             }
+            let protoLabel = DialerRegistry.shared.dialer(for: policy)?.protocolLabel ?? "proxy"
             onNoDataTimeout = {
-                Diag.log("proxy", "[本地代理] TCP 建连后 8s 无回包，记录失败样本 [\(policy)]")
+                ProtocolErrorMetrics.record(protocol: protoLabel, stage: "first_byte_timeout",
+                                            error: "本地代理 8s 无回包 [\(policy)]")
+                Diag.logRateLimited(.warning, "proxy",
+                                    key: "local-nodata|\(protoLabel)|\(policy)", window: 10,
+                                    "[本地代理] TCP 建连后 8s 无回包 [proto=\(protoLabel) policy=\(policy)]")
                 LatencyStore.shared.recordFailure(policy)
             }
             onZeroReplyClose = {
-                Diag.log("proxy", "[本地代理] TCP 发出数据后 0 回包断连，记录失败样本 [\(policy)]")
+                ProtocolErrorMetrics.record(protocol: protoLabel, stage: "zero_reply_close",
+                                            error: "本地代理 0 回包断连 [\(policy)]")
+                Diag.logRateLimited(.warning, "proxy",
+                                    key: "local-zeroreply|\(protoLabel)|\(policy)", window: 10,
+                                    "[本地代理] TCP 发出数据后 0 回包断连 [proto=\(protoLabel) policy=\(policy)]")
                 LatencyStore.shared.recordFailure(policy)
             }
         } else {
@@ -1010,6 +1054,21 @@ func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
             onFirstByte = nil
             onNoDataTimeout = nil
             onZeroReplyClose = nil
+        }
+        let relayProto: String = {
+            if isProxy, let policy = policyName {
+                return DialerRegistry.shared.dialer(for: policy)?.protocolLabel ?? "proxy"
+            }
+            return "direct"
+        }()
+        let relayPolicy = policyName ?? (isProxy ? "PROXY" : "DIRECT")
+        let onErrorClose: @Sendable (_ stage: String, _ error: String, _ down: UInt64, _ up: UInt64) -> Void = { stage, errMsg, down, up in
+            if stage.hasPrefix("upstream_") {
+                ProtocolErrorMetrics.record(protocol: relayProto, stage: stage, error: errMsg)
+                Diag.logRateLimited(.warning, "proxy",
+                                    key: "local-relay|\(relayProto)|\(relayPolicy)|\(stage)", window: 5,
+                                    "[本地代理] 中继异常中断 [proto=\(relayProto) policy=\(relayPolicy) stage=\(stage) ↑\(up)B ↓\(down)B] \(errMsg)")
+            }
         }
         await ProxyStreamRelay.run(
             a, b, isProxy: isProxy, groupName: groupName, policyName: policyName,
@@ -1019,6 +1078,7 @@ func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
             onZeroReplyClose: onZeroReplyClose,
             onClientPayload: onClientPayload,
             onServerPayload: onServerPayload,
+            onErrorClose: onErrorClose,
             onFinish: onFinish)
     } else {
         await relay(client, upstream)

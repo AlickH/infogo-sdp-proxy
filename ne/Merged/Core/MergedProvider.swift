@@ -121,6 +121,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         diagnosticsInstalled = true
         atexit {
             Diag.log(.notify, "lifecycle", "进程 atexit 退出")
+            Diag.flush()
+            EventLog.flush()
         }
         // SIGPIPE 不能走“记录后 re-raise”：任何裸 socket 的 EPIPE 都会
         // 把整个 NE 进程杀掉。写入侧改用 SO_NOSIGPIPE（见 RealityTLS），
@@ -140,7 +142,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         // 未捕获异常（Swift/ObjC）会在 abort 前走到这里
         NSSetUncaughtExceptionHandler { ex in
-            Diag.log(.error, "lifecycle", "未捕获异常: \(ex.name.rawValue) \(ex.reason ?? "")")
+            let detail = "\(ex.name.rawValue) \(ex.reason ?? "")"
+            Diag.log(.error, "lifecycle", "未捕获异常: \(detail)")
+            EventLog.record(category: "lifecycle", severity: "error", title: "扩展未捕获异常", detail: detail)
+            Diag.flush()
+            EventLog.flush()
         }
     }
 
@@ -154,6 +160,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
         PhysicalPath.shared.start()
         TrafficStatsStore.shared.reset()
+        ProtocolErrorMetrics.reset()
         ProxyTransport.defaultPhysicalInterface = { PhysicalPath.shared.interface }
         ProxyTransport.defaultPhysicalInterfaceIndex = { PhysicalPath.shared.index }
         Gateway.configureParameters = { params, host in
@@ -161,10 +168,27 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         SwiftQUICConnection.defaultPhysicalInterface = { PhysicalPath.shared.interface }
         SwiftQUICConnection.defaultPhysicalInterfaceIndex = { PhysicalPath.shared.index }
+        SwiftQUICConnection.diagnosticSink = { stage, msg in
+            ProtocolErrorMetrics.record(protocol: "quic", stage: stage, error: msg)
+            Diag.logRateLimited(.warning, "quic", key: "quic|\(stage)", window: 10,
+                                "QUIC 异常 [\(stage)] \(msg)")
+        }
+        HTTP2Client.diagnosticSink = { stage, msg in
+            ProtocolErrorMetrics.record(protocol: "h2", stage: stage, error: msg)
+            Diag.logRateLimited(.warning, "h2", key: "h2|\(stage)", window: 10,
+                                "HTTP/2 异常 [\(stage)] \(msg)")
+        }
+        SmuxSession.diagnosticSink = { stage, msg in
+            ProtocolErrorMetrics.record(protocol: "singmux", stage: stage, error: msg)
+            Diag.logRateLimited(.warning, "proxy", key: "smux|\(stage)", window: 10,
+                                "Mux 异常 [\(stage)] \(msg)")
+        }
         RealityTLSStream.setDefaultPhysicalInterfaceProvider { PhysicalPath.shared.index }
         SSHClient.setDefaultPhysicalInterfaceProvider { PhysicalPath.shared.index }
         DnsProxy.installDoHH2Factory { host, port, iface, onClose in
-            DoHHTTP2ClientSession(host: host, port: port, iface: iface, onClose: onClose)
+            DoHHTTP2ClientSession(host: host, port: port, iface: iface,
+                                  skipVerify: DnsProxy.encryptedDNSSkipCertVerification,
+                                  onClose: onClose)
         }
         if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
             LatencyStore.shared.loadSmartSnapshot(from: smartURL)
@@ -181,6 +205,35 @@ final class MergedProvider: NEPacketTunnelProvider {
         let profile = Self.loadProfile()
         let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
         Diag.setLogLevel(surge.logLevel)
+        if let dirtyWarning = Diag.checkAndMarkProcessStart() {
+            Diag.log(.warning, "lifecycle", dirtyWarning)
+            EventLog.record(category: "lifecycle", severity: "warning",
+                            title: "检测到上次异常退出", detail: dirtyWarning)
+        }
+        do {
+            let info = Bundle.main.infoDictionary
+            let appVer = (info?["CFBundleShortVersionString"] as? String) ?? "?"
+            let appBuild = (info?["CFBundleVersion"] as? String) ?? "?"
+            let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+            #if arch(arm64)
+            let arch = "arm64"
+            #elseif arch(x86_64)
+            let arch = "x86_64"
+            #else
+            let arch = "unknown"
+            #endif
+            let tcpStackName = (cfg["tcpStack"] as? String) ?? "default"
+            let routeModeRaw = (cfg["mode"] as? String) ?? "rule"
+            let mitmOn = (cfg["mitm"] as? [String: Any])?["enabled"] as? Bool ?? false
+            let envSummary = "FlameNE v\(appVer)(\(appBuild)) macOS=\(osVer) arch=\(arch)"
+                + " pid=\(getpid()) logLevel=\(Diag.currentLogLevel)"
+                + " mode=\(routeModeRaw) tcpStack=\(tcpStackName)"
+                + " mitm=\(mitmOn) ipv6=\(surge.ipv6 == true) findProcess=\(surge.findProcessMode)"
+                + " proxies=\(profile.proxies.count) groups=\(profile.proxyGroups.count) rules=\(profile.rules.count)"
+            Diag.log(.notify, "lifecycle", "启动环境: \(envSummary)")
+            EventLog.record(category: "lifecycle", severity: "notify",
+                            title: "隧道启动", detail: envSummary)
+        }
         // rematch / sub-rules 配置写错必须在启动阶段失败：静默丢掉一条规则
         // 会让流量落到下一条（通常是 MATCH/DIRECT），用户看不出没生效。
         if let rematchError = Self.rematchConfigError(profile: profile) {
@@ -327,7 +380,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         ProtocolSniffer.shared.configureHostLists(forceHTTP: surge.forceHTTPEngineHosts, rawTCP: surge.rawTCPHosts, rawTCPKeywords: surge.rawTCPKeywords)
         d.setExcludeSimpleHostnames(surge.excludeSimpleHostnames)
         d.setHijackDNS(surge.hijackDNS)
-        d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
+        d.setOutboundDomains(Self.allOutboundDomains(profile: profile, cfg: cfg))
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         Self.applyDNSFallback(d, cfg: cfg)
@@ -452,9 +505,12 @@ final class MergedProvider: NEPacketTunnelProvider {
                 if self.streamEngine != nil {
                     let profile = Self.loadProfile()
                     _ = self.registerStreamProxies(profile: profile, cfg: cfg)
+                    self.dispatcher?.setOutboundDomains(Self.allOutboundDomains(profile: profile, cfg: cfg))
                     self.syncTunnelStreamDialers(self.engines)
+                    self.ruleRefreshLock.lock()
                     self.lastRuleInputs = ""
                     self.lastRuleRefreshStamp = ""
+                    self.ruleRefreshLock.unlock()
                     self.refreshRuleTable()
                     self.groupProbeScheduler.reset()
                 } else if let json = try? JSONSerialization.data(withJSONObject: cfg),
@@ -566,6 +622,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             if let error = error {
                 Diag.log(.error, "merged", "应用网络设置失败: \(error.localizedDescription)")
+                self.cleanupAfterStartFailure()
                 completionHandler(error)
                 return
             }
@@ -582,12 +639,21 @@ final class MergedProvider: NEPacketTunnelProvider {
             d.start(configs: configs) { startError in
                 if let startError = startError {
                     Diag.log(.error, "merged", "引擎启动失败: \(startError.localizedDescription)")
+                    EventLog.record(category: "lifecycle", severity: "error",
+                                    title: "引擎启动失败", detail: startError.localizedDescription)
+                    self.cleanupAfterStartFailure()
                 } else {
-                    Diag.log(.notify, "merged", "全部引擎已就绪 " +
-                             engineList.map { "\($0.name)=\($0.routes.count)路由" }
-                                 .joined(separator: " "))
+                    let readyText = engineList.map { "\($0.name)=\($0.routes.count)路由" }.joined(separator: " ")
+                    Diag.log(.notify, "merged", "全部引擎已就绪 \(readyText)")
+                    EventLog.record(category: "lifecycle", severity: "notify",
+                                    title: "隧道就绪", detail: readyText)
+                    if let rt = self.mitmRuntime, !rt.issues.isEmpty {
+                        let summary = rt.issues.prefix(3).map(\.message).joined(separator: "；")
+                        EventLog.record(category: "mitm", severity: "warning",
+                                        title: "MITM 配置告警（\(rt.issues.count) 项）", detail: summary)
+                    }
+                    self.startHeartbeatTimerIfActive()
                 }
-                self.startHeartbeatTimerIfActive()
                 completionHandler(startError)
             }
         }
@@ -938,8 +1004,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         let total = networkResetCount
         networkResetLock.unlock()
 
-        Diag.log(.notify, "merged", "网络状态复位（reason=\(reason), count=\(total), "
-                 + "tcp=\(counts.0), udp=\(counts.1), l3=\(l3ResetCount)）")
+        let resetMsg = "reason=\(reason), count=\(total), tcp=\(counts.0), udp=\(counts.1), l3=\(l3ResetCount)"
+        Diag.log(.notify, "merged", "网络状态复位（\(resetMsg)）")
+        EventLog.record(category: "network", severity: "notify", title: "网络状态复位", detail: resetMsg)
         if triggerProbe {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self else { return }
@@ -986,12 +1053,59 @@ final class MergedProvider: NEPacketTunnelProvider {
         return text
     }
 
+    /// 串行化 `applyConfiguration`，避免定时监控 / XPC / ExternalController / 订阅刷新并发交错重建引擎。
+    private let applyConfigQueue = DispatchQueue(label: "com.alick.flame.merged.apply", qos: .userInitiated)
+
+    /// 合并代理节点服务器域名与域名型 DNS 上游（DoH/DoT/DoQ、fallback、dnsPolicy），
+    /// 保证它们在 DNS 阶段永远返回真实 IP，不落入 fake-IP 回环。
+    static func allOutboundDomains(profile: Profile, cfg: [String: Any]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        func addHost(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let host: String
+            if let url = URL(string: trimmed), let h = url.host, !h.isEmpty {
+                host = h.lowercased()
+            } else {
+                let noHash = trimmed.split(separator: "#", maxSplits: 1).first.map(String.init) ?? trimmed
+                let clean = noHash.hasPrefix("[")
+                    ? String(noHash.dropFirst().prefix(while: { $0 != "]" }))
+                    : (noHash.split(separator: ":", maxSplits: 1).first.map(String.init) ?? noHash)
+                host = clean.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            }
+            guard !host.isEmpty,
+                  IPPrefix.parseIP(host) == nil,
+                  !host.contains(":") else { return }
+            if seen.insert(host).inserted { out.append(host) }
+        }
+        for d in Self.outboundServerDomains(profile: profile) { addHost(d) }
+        for s in (cfg["dnsUpstreams"] as? [String]) ?? [] { addHost(s) }
+        for s in (cfg["dnsFallback"] as? [String]) ?? [] { addHost(s) }
+        for line in (cfg["dnsPolicy"] as? [String]) ?? [] {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            for srv in parts[1].split(separator: ",") {
+                addHost(String(srv))
+            }
+        }
+        return out
+    }
+
     /// 运行中应用新的 providerConfiguration。
     ///
     /// 只做三件事：算新引擎集合 → 换掉旧引擎 → 重新下发网络设置。
     /// packetFlow 与隧道接口保持不动，所以界面上的 VPN 连接不会闪断。
     func applyConfiguration(_ json: String,
                                     completion: @escaping (String) -> Void) {
+        applyConfigQueue.async { [weak self] in
+            guard let self else { completion("error:stopped"); return }
+            self.applyConfigurationOnQueue(json, completion: completion)
+        }
+    }
+
+    private func applyConfigurationOnQueue(_ json: String,
+                                           completion: @escaping (String) -> Void) {
         lifecycleLock.lock()
         let alreadyStopped = isStopped
         lifecycleLock.unlock()
@@ -1016,6 +1130,35 @@ final class MergedProvider: NEPacketTunnelProvider {
         let profile = Self.loadProfile()
         let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
         Diag.setLogLevel(surge.logLevel)
+        if let dirtyWarning = Diag.checkAndMarkProcessStart() {
+            Diag.log(.warning, "lifecycle", dirtyWarning)
+            EventLog.record(category: "lifecycle", severity: "warning",
+                            title: "检测到上次异常退出", detail: dirtyWarning)
+        }
+        do {
+            let info = Bundle.main.infoDictionary
+            let appVer = (info?["CFBundleShortVersionString"] as? String) ?? "?"
+            let appBuild = (info?["CFBundleVersion"] as? String) ?? "?"
+            let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+            #if arch(arm64)
+            let arch = "arm64"
+            #elseif arch(x86_64)
+            let arch = "x86_64"
+            #else
+            let arch = "unknown"
+            #endif
+            let tcpStackName = (cfg["tcpStack"] as? String) ?? "default"
+            let routeModeRaw = (cfg["mode"] as? String) ?? "rule"
+            let mitmOn = (cfg["mitm"] as? [String: Any])?["enabled"] as? Bool ?? false
+            let envSummary = "FlameNE v\(appVer)(\(appBuild)) macOS=\(osVer) arch=\(arch)"
+                + " pid=\(getpid()) logLevel=\(Diag.currentLogLevel)"
+                + " mode=\(routeModeRaw) tcpStack=\(tcpStackName)"
+                + " mitm=\(mitmOn) ipv6=\(surge.ipv6 == true) findProcess=\(surge.findProcessMode)"
+                + " proxies=\(profile.proxies.count) groups=\(profile.proxyGroups.count) rules=\(profile.rules.count)"
+            Diag.log(.notify, "lifecycle", "启动环境: \(envSummary)")
+            EventLog.record(category: "lifecycle", severity: "notify",
+                            title: "隧道启动", detail: envSummary)
+        }
         // 热更新同样先校验：配置写错时保留当前规则表并明确报错，不要把
         // 全表替换成空。
         if let rematchError = Self.rematchConfigError(profile: profile) {
@@ -1131,10 +1274,17 @@ final class MergedProvider: NEPacketTunnelProvider {
         ProtocolSniffer.shared.configureHostLists(forceHTTP: surge.forceHTTPEngineHosts, rawTCP: surge.rawTCPHosts, rawTCPKeywords: surge.rawTCPKeywords)
         d.setExcludeSimpleHostnames(surge.excludeSimpleHostnames)
         d.setHijackDNS(surge.hijackDNS)
-        d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
+        d.setOutboundDomains(Self.allOutboundDomains(profile: profile, cfg: cfg))
+        let dnsUpstreams = (cfg["dnsUpstreams"] as? [String]) ?? []
+        d.setCustomDNSUpstreams(dnsUpstreams)
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         Self.applyDNSFallback(d, cfg: cfg)
-        d.setDNSMode((cfg["dnsMode"] as? String) ?? "system")
+        d.setDNSMode((cfg["dnsMode"] as? String) ?? (dnsUpstreams.isEmpty ? "system" : "custom"))
+        let deadline = (cfg["dnsDeadline"] as? NSNumber)?.doubleValue
+        let cooldown = (cfg["dnsCooldown"] as? NSNumber)?.doubleValue
+        d.setDNSTiming(deadline: deadline, cooldown: cooldown)
+        d.setDNSServeStale((cfg["dnsServeStale"] as? Bool) ?? true)
+        d.setDNSFallbackPhysical((cfg["dnsFallbackPhysical"] as? Bool) == true)
         d.setFakeIPv6Enabled((cfg["fakeIPv6"] as? Bool) == true)
         let removed = d.swapEngines(next)
         engines = next
@@ -1166,8 +1316,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             outboundDomains: Self.outboundServerDomains(profile: profile),
             dnsUpstreams: (cfg["dnsUpstreams"] as? [String]) ?? []
         ))
+        ruleRefreshLock.lock()
         lastRuleInputs = ruleInputFingerprint(profile: profile, cfg: cfg)
         lastRuleRefreshStamp = ""
+        ruleRefreshLock.unlock()
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: newSelections)
         autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile, selections: newSelections)
         if modeChanged {
@@ -1176,9 +1328,13 @@ final class MergedProvider: NEPacketTunnelProvider {
                 let t1 = NativeRelay.cancelAllRelays()
                 let t2 = ProxyStreamRelay.cancelAllRelays()
                 let u = stream?.closeAllUDPFlows() ?? 0
-                Diag.log(.notify, "merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
+                let msg = "\(oldRouteMode.rawValue) → \(newRouteMode.rawValue)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）"
+                Diag.log(.notify, "merged", "出站模式切换 \(msg)")
+                EventLog.record(category: "config", severity: "notify", title: "出站模式切换", detail: msg)
             } else {
-                Diag.log(.notify, "merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)")
+                let msg = "\(oldRouteMode.rawValue) → \(newRouteMode.rawValue)"
+                Diag.log(.notify, "merged", "出站模式切换 \(msg)")
+                EventLog.record(category: "config", severity: "notify", title: "出站模式切换", detail: msg)
             }
         } else if disconnectOnPolicyChange, !changedGroups.isEmpty {
             d.clearPinnedFlows()
@@ -1291,6 +1447,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             if fingerprint == self.appliedFingerprint {
                 d.startDNS()
                 Diag.log(.notify, "merged", "热更新完成（网络设置未变）引擎=\(nextNames)")
+                EventLog.record(category: "config", severity: "notify", title: "配置热更新完成",
+                                detail: "网络设置未变 引擎=\(nextNames)")
                 completion("ok:networkUnchanged,engines=\(nextNames)")
                 return
             }
@@ -1309,6 +1467,8 @@ final class MergedProvider: NEPacketTunnelProvider {
                 self.networkGeneration += 1
                 self.dispatcher?.startDNS()
                 Diag.log(.notify, "merged", "热更新完成 引擎=\(nextNames)")
+                EventLog.record(category: "config", severity: "notify", title: "配置热更新完成",
+                                detail: "网络设置已更新 引擎=\(nextNames)")
                 completion("ok:\(nextNames)")
             }
         }
@@ -1319,6 +1479,43 @@ final class MergedProvider: NEPacketTunnelProvider {
         lifecycleLock.lock()
         if !isStopped { configWatchActive = true }
         lifecycleLock.unlock()
+    }
+
+    /// 启动中途失败时统一回收已开启的定时器、本地代理、监控与全局闭包，防止残留泄漏。
+    private func cleanupAfterStartFailure() {
+        lifecycleLock.lock()
+        isStopped = true
+        configWatchActive = false
+        let diag = diagTimer
+        diagTimer = nil
+        let watcher = ruleSetWatcher
+        ruleSetWatcher = nil
+        let obs = providerRefreshObserver
+        providerRefreshObserver = nil
+        lifecycleLock.unlock()
+
+        diag?.cancel()
+        watcher?.stop()
+        if let obs { NotificationCenter.default.removeObserver(obs) }
+        DnsProxy.setProxiedEncryptedDNSHandler(nil)
+        dispatcher?.stopDNS()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        dispatcher?.stop()
+        dispatcher = nil
+        LocalProxyServer.shared.setMITMRuntime(nil)
+        LocalProxyServer.shared.setSmartFailoverResolver(nil)
+        LocalProxyServer.shared.stop()
+        ExternalController.shared.stop()
+        streamEngine?.setMITMRuntime(nil)
+        streamEngine?.setSmartFailoverResolver(nil)
+        streamEngine = nil
+        mitmRuntime = nil
+        _ = pcapSink.stop()
+        refresherScheduler.stop()
+        DialerRegistry.shared.setPolicyResolver(nil)
+        engines = []
+        syncTunnelStreamDialers([])
     }
 
     override func stopTunnel(with reason: NEProviderStopReason,
@@ -1345,8 +1542,16 @@ final class MergedProvider: NEPacketTunnelProvider {
         if let hitsURL = SharedStore.ruleHitsURL {
             RuleHitStore.shared.save(to: hitsURL, force: true)
         }
+        DnsProxy.setProxiedEncryptedDNSHandler(nil)
+        SwiftQUICConnection.diagnosticSink = nil
+        HTTP2Client.diagnosticSink = nil
+        SmuxSession.diagnosticSink = nil
         dispatcher?.stopDNS()
-        Diag.log(.notify, "merged", "停止 reason=\(String(describing: reason))")
+        let reasonText = String(describing: reason)
+        Diag.log(.notify, "merged", "停止 reason=\(reasonText)")
+        EventLog.record(category: "lifecycle", severity: "notify", title: "隧道停止", detail: "reason=\(reasonText)")
+        Diag.markCleanShutdown()
+        EventLog.flush()
         Diag.flush()
         pathMonitor?.cancel()
         pathMonitor = nil
@@ -1363,6 +1568,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         ExternalController.shared.stop()
         streamEngine?.setMITMRuntime(nil)
         streamEngine?.setSmartFailoverResolver(nil)
+        streamEngine = nil
         mitmRuntime = nil
         _ = pcapSink.stop()
         // 一个入口统一取消四个刷新器的 timer。
@@ -1609,9 +1815,16 @@ extension MergedProvider: ExternalControllerBackend {
         selections[group] = member
         cfg["selections"] = selections
         SharedStore.writeConfig(cfg)
+        if let url = SharedStore.configURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let stamp = attrs[.modificationDate] as? Date {
+            lastConfigStamp = stamp
+        }
         lastSelections = selections
+        ruleRefreshLock.lock()
         lastRuleInputs = ""
         lastRuleRefreshStamp = ""
+        ruleRefreshLock.unlock()
         refreshRuleTable()
         let disconnect = (cfg["disconnectOnPolicyChange"] as? Bool) ?? true
         if disconnect {
@@ -2741,21 +2954,33 @@ extension MergedProvider: ExternalControllerBackend {
             let port = UInt16(url.port ?? (isDoH ? 443 : 853))
             let path = url.path.isEmpty ? "/dns-query" : url.path
 
-            // 按当前出站模式选择代理策略
+            // 按当前出站模式选择代理策略（统一经 RuleEngine 解析，支持策略组与 Smart 组）
             let policy: String?
             switch routingMode {
             case .direct:
                 policy = nil
             case .global:
-                let gp = globalProxy.trimmingCharacters(in: .whitespaces)
-                let upper = gp.uppercased()
-                policy = (!gp.isEmpty && upper != "DIRECT" && upper != "REJECT") ? gp : nil
+                if let rules = capturedRuleEngine {
+                    let ipVal = IPPrefix.parseIP(host) ?? (IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0)
+                    let domainVal = IPPrefix.parseIP(host) == nil ? host : nil
+                    let ctx = MatchContext(destination: ipVal, port: port, domain: domainVal)
+                    let out = rules.finalOutbound(for: ctx) ?? rules.finalOutbound
+                    if case .stream(_, let name) = out {
+                        policy = name
+                    } else {
+                        policy = nil
+                    }
+                } else {
+                    let gp = globalProxy.trimmingCharacters(in: .whitespaces)
+                    let upper = gp.uppercased()
+                    policy = (!gp.isEmpty && upper != "DIRECT" && upper != "REJECT") ? gp : nil
+                }
             case .rule:
                 if let rules = capturedRuleEngine {
                     let ipVal = IPPrefix.parseIP(host) ?? (IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0)
                     let domainVal = IPPrefix.parseIP(host) == nil ? host : nil
                     let ctx = MatchContext(destination: ipVal, port: port, domain: domainVal)
-                    let out = rules.outbound(for: ctx) ?? rules.finalOutbound
+                    let out = rules.outbound(for: ctx) ?? rules.finalOutbound(for: ctx) ?? rules.finalOutbound
                     if case .stream(_, let name) = out {
                         policy = name
                     } else {
@@ -2871,21 +3096,34 @@ extension MergedProvider: ExternalControllerBackend {
                                                 }
                                                 let body = Data(acc.buf[range.upperBound...])
                                                 var expectedLen: Int?
+                                                var isChunked = false
                                                 for line in head.components(separatedBy: "\r\n") {
-                                                    if line.lowercased().hasPrefix("content-length:") {
+                                                    let low = line.lowercased()
+                                                    if low.hasPrefix("content-length:") {
                                                         let parts = line.split(separator: ":", maxSplits: 1)
                                                         if parts.count == 2,
                                                            let n = Int(parts[1].trimmingCharacters(in: .whitespaces)),
                                                            n >= 0, n <= 131_072 {
                                                             expectedLen = n
                                                         }
+                                                    } else if low.hasPrefix("transfer-encoding:"), low.contains("chunked") {
+                                                        isChunked = true
                                                     }
                                                 }
-                                                if let n = expectedLen, body.count >= n {
+                                                if isChunked {
+                                                    let decoded = HTTPBodyDecoder.decodePayload(
+                                                        body, transferEncoding: "chunked",
+                                                        contentEncoding: nil,
+                                                        isChunkedHint: true,
+                                                        maxOutputBytes: 131_072)
+                                                    if decoded.chunkedComplete && !decoded.sizeLimitExceeded {
+                                                        complete(decoded.data)
+                                                        return
+                                                    }
+                                                } else if let n = expectedLen, body.count >= n {
                                                     complete(Data(body.prefix(n)))
                                                     return
-                                                }
-                                                if isComplete && !body.isEmpty {
+                                                } else if isComplete && !body.isEmpty {
                                                     complete(body)
                                                     return
                                                 }

@@ -151,7 +151,7 @@ struct SurgeRuntimeSelfTest {
               && captured[0].1 == "警告：超时"
               && captured[1].1 == "连接失败",
               "\(captured)")
-        check("loglevel 重置为 nil 时恢复 verbose", Diag.currentLogLevel == .verbose)
+        check("loglevel 重置为 nil 时恢复默认级别", Diag.currentLogLevel == Diag.defaultLevel)
 
         // 6. SurgeRuntimeConfig.resolve
         var p = Profile()

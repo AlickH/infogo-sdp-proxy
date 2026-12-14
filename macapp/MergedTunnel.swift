@@ -19,68 +19,68 @@ final class MergedTunnel: @unchecked Sendable {
     /// 跨进程（菜单栏常驻进程 ↔ 主窗口进程）同步出站模式与全局出口的 Darwin 通知名。
     static let routingChangedNotification = "com.alick.flame.routingChanged"
 
-    private static let configsKey = "sdp.merged.configs"
+    private static let configsKey = "flame.merged.configs"
     /// 用户指定的直连网段：命中这些网段的流量不进任何隧道，直接走物理网卡。
-    private static let directKey = "sdp.merged.directRoutes"
+    private static let directKey = "flame.merged.directRoutes"
     /// 完整分流规则（数组，按顺序生效）。格式见 RuleEngine.build 的说明。
-    private static let rulesKey = "sdp.merged.rules"
+    private static let rulesKey = "flame.merged.rules"
     /// 节点列表（可被规则引用的出站目标）
     /// 通用设置里的「跳过代理」列表（相当于 Surge 的 skip-proxy）：
     /// 命中这些地址/网段的流量永远不走隧道，由物理网卡直连。
-    private static let skipProxyKey = "sdp.merged.skipProxy"
+    private static let skipProxyKey = "flame.merged.skipProxy"
     /// 用户手动保存的跳过代理列表（切到未声明 skip-proxy 的配置时恢复）。
-    private static let userSkipProxyKey = "sdp.merged.userSkipProxy"
+    private static let userSkipProxyKey = "flame.merged.userSkipProxy"
     /// 策略组的手动选择（组名 → 成员名）
-    private static let selectionsKey = "sdp.merged.selections"
+    private static let selectionsKey = "flame.merged.selections"
     /// 接管模式：full / proxyFirst / standard，缺省 full。
     ///
     /// 取代旧的布尔 `sdp.merged.proxyTakeover`——布尔无法表达「默认路由
     /// 全接管」这一档。旧键仍会被读取并迁移（见 `takeoverMode`）。
-    private static let takeoverModeKey = "sdp.merged.takeoverMode"
-    private static let helperManagesWebProxyKey = "sdp.merged.helperManagesWebProxy"
+    private static let takeoverModeKey = "flame.merged.takeoverMode"
+    private static let helperManagesWebProxyKey = "flame.merged.helperManagesWebProxy"
     /// 旧键，仅用于迁移。
-    private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
+    private static let legacyProxyTakeoverKey = "flame.merged.proxyTakeover"
     /// 出站路由模式：rule / global / direct。
-    private static let routingModeKey = "sdp.merged.routingMode"
+    private static let routingModeKey = "flame.merged.routingMode"
     /// 全局模式选定的出口名称（空字符串表示自动选择）。
-    private static let globalProxyKey = "sdp.merged.globalProxy"
+    private static let globalProxyKey = "flame.merged.globalProxy"
     /// DNS 服务器模式：system / custom / mixed。
-    private static let dnsModeKey = "sdp.merged.dnsMode"
+    private static let dnsModeKey = "flame.merged.dnsMode"
     /// 明文自定义 DNS。
-    private static let dnsServersKey = "sdp.merged.dnsServers"
+    private static let dnsServersKey = "flame.merged.dnsServers"
     /// 加密 DNS（DoT/DoH/DoQ URL）。
-    private static let dnsEncryptedKey = "sdp.merged.dnsEncryptedServers"
+    private static let dnsEncryptedKey = "flame.merged.dnsEncryptedServers"
     /// 用户手动保存的 DNS 配置（切到未声明 DNS 的配置时恢复）。
-    private static let userDNSModeKey = "sdp.merged.userDNSMode"
-    private static let userDNSServersKey = "sdp.merged.userDNSServers"
-    private static let userDNSEncryptedKey = "sdp.merged.userDNSEncryptedServers"
+    private static let userDNSModeKey = "flame.merged.userDNSMode"
+    private static let userDNSServersKey = "flame.merged.userDNSServers"
+    private static let userDNSEncryptedKey = "flame.merged.userDNSEncryptedServers"
     /// 旧版合并字段；仅用于迁移。
-    private static let dnsUpstreamsKey = "sdp.merged.dnsUpstreams"
-    private static let dnsDeadlineKey = "sdp.merged.dnsDeadline"
-    private static let dnsCooldownKey = "sdp.merged.dnsCooldown"
-    private static let dnsFallbackPhysicalKey = "sdp.merged.dnsFallbackPhysical"
+    private static let dnsUpstreamsKey = "flame.merged.dnsUpstreams"
+    private static let dnsDeadlineKey = "flame.merged.dnsDeadline"
+    private static let dnsCooldownKey = "flame.merged.dnsCooldown"
+    private static let dnsFallbackPhysicalKey = "flame.merged.dnsFallbackPhysical"
     /// 域名分流 DNS：一行一条 `<后缀> <上游[,上游]>`。
-    private static let dnsPolicyKey = "sdp.merged.dnsPolicy"
+    private static let dnsPolicyKey = "flame.merged.dnsPolicy"
     /// fallback DNS + 污染过滤。
-    private static let dnsFallbackKey = "sdp.merged.dnsFallback"
-    private static let dnsFallbackGeoIPKey = "sdp.merged.dnsFallback.geoip"
-    private static let dnsFallbackCIDRsKey = "sdp.merged.dnsFallback.cidrs"
-    private static let dnsFallbackDomainsKey = "sdp.merged.dnsFallback.domains"
+    private static let dnsFallbackKey = "flame.merged.dnsFallback"
+    private static let dnsFallbackGeoIPKey = "flame.merged.dnsFallback.geoip"
+    private static let dnsFallbackCIDRsKey = "flame.merged.dnsFallback.cidrs"
+    private static let dnsFallbackDomainsKey = "flame.merged.dnsFallback.domains"
     /// 本地代理：端口、LAN、认证、外部流量 MITM。
-    private static let localHTTPPortKey = "sdp.merged.localProxy.httpPort"
-    private static let localSOCKSPortKey = "sdp.merged.localProxy.socksPort"
-    private static let localHTTPBindHostKey = "sdp.merged.localProxy.httpBindHost"
-    private static let localSOCKSBindHostKey = "sdp.merged.localProxy.socksBindHost"
-    private static let localAllowLANKey = "sdp.merged.localProxy.allowLAN"
-    private static let localRestrictedToLANKey = "sdp.merged.localProxy.restrictedToLAN"
-    private static let localMITMExternalKey = "sdp.merged.localProxy.mitmExternal"
-    private static let localUserKey = "sdp.merged.localProxy.username"
-    private static let localPassKey = "sdp.merged.localProxy.password"
-    private static let surgeRuntimeKey = "sdp.merged.surgeRuntime"
-    private static let externalControllerKey = "sdp.merged.externalController"
-    private static let externalControllerSecretKey = "sdp.merged.externalControllerSecret"
-    private static let externalControllerWebDashboardKey = "sdp.merged.externalControllerWebDashboard"
-    private static let externalControllerTLSKey = "sdp.merged.externalControllerTLS"
+    private static let localHTTPPortKey = "flame.merged.localProxy.httpPort"
+    private static let localSOCKSPortKey = "flame.merged.localProxy.socksPort"
+    private static let localHTTPBindHostKey = "flame.merged.localProxy.httpBindHost"
+    private static let localSOCKSBindHostKey = "flame.merged.localProxy.socksBindHost"
+    private static let localAllowLANKey = "flame.merged.localProxy.allowLAN"
+    private static let localRestrictedToLANKey = "flame.merged.localProxy.restrictedToLAN"
+    private static let localMITMExternalKey = "flame.merged.localProxy.mitmExternal"
+    private static let localUserKey = "flame.merged.localProxy.username"
+    private static let localPassKey = "flame.merged.localProxy.password"
+    private static let surgeRuntimeKey = "flame.merged.surgeRuntime"
+    private static let externalControllerKey = "flame.merged.externalController"
+    private static let externalControllerSecretKey = "flame.merged.externalControllerSecret"
+    private static let externalControllerWebDashboardKey = "flame.merged.externalControllerWebDashboard"
+    private static let externalControllerTLSKey = "flame.merged.externalControllerTLS"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -2098,7 +2098,7 @@ final class MergedTunnel: @unchecked Sendable {
 
 /// 本机日志级别偏好（应用级设置，不随配置切换变化；空字符串表示跟随配置中的 loglevel 或使用默认级别）。
 enum LogLevelPreference {
-    static let key = "sdp.app.logLevel"
+    static let key = "flame.app.logLevel"
 
     /// 规范值：`""`（默认/跟随配置）、`"verbose"`、`"info"`、`"notify"`、`"warning"`、`"error"`。
     static var value: String {

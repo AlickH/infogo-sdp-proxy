@@ -281,7 +281,7 @@ enum MITMSettings {
 
     /// 密钥材料在 Keychain 中的位置：generic password 条目，自有 service。
     /// account 与旧 UserDefaults 键同名（caP12 / caPassphrase / serverCerts），
-    /// 便于按条目迁移与排查；NE 侧 CA 私钥用另一 service（`com.alick.sdp.mitm.ca`），互不混用。
+    /// 便于按条目迁移与排查；NE 侧 CA 私钥用另一 service（`com.alick.flame.mitm.ca`），互不混用。
     private static let keychainService = "com.alick.flame.mitm"
     private static let caP12Account = "caP12"
     private static let caPassphraseAccount = "caPassphrase"

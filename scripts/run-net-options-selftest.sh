@@ -376,7 +376,7 @@ echo
 echo "==> 3. 平台证据"
 echo "-- 本项目 entitlements 里的 Multipath Networking Entitlement："
 if grep -q "com.apple.developer.networking.multipath" \
-        ne/FlameNE.entitlements macapp/SDP.entitlements 2>/dev/null; then
+        ne/FlameNE.entitlements macapp/Flame.entitlements 2>/dev/null; then
     echo "   存在（与下面的实测结论不一致，请复查）"
 else
     echo "   不存在 → NWParameters.multipathServiceType 不能真正启用 MPTCP"

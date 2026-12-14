@@ -26,7 +26,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     static let shared = MergedVPN()
 
     static let extensionID = "com.alick.flame.tunnel"
-    private static let autoStartKey = "sdp.merged.vpnWanted"
+    private static let autoStartKey = "flame.merged.vpnWanted"
 
     /// **唯一状态源**：隧道是否连着。开关、图标、文字全部读它。
     /// 直接来自 `NEVPNStatus`，与系统设置面板一致。
@@ -42,16 +42,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 这是全局设置，原先分散在 WireGuard / Tailscale 各自配置表单里，
     /// 但两者最终都作用于同一条合并隧道，按功能各配一份没有意义。
     /// 现在统一提到这里，直接写进 VPN 配置的 OnDemand 规则。
-    private static let onDemandKey = "sdp.merged.onDemand"
+    private static let onDemandKey = "flame.merged.onDemand"
     @Published private(set) var onDemand: Bool
 
     /// **接管模式**：TUN（全接管）/ 系统代理优先（TUN + 系统代理）/ 非默认路由。
     ///
     /// 前两档都是默认路由全接管，区别只在是否下发系统代理；第三档不装默认路由。
     /// 具体语义见 `TakeoverMode`。
-    private static let takeoverModeKey = "sdp.merged.takeoverMode"
+    private static let takeoverModeKey = "flame.merged.takeoverMode"
     /// 旧布尔键，仅用于迁移。
-    private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
+    private static let legacyProxyTakeoverKey = "flame.merged.proxyTakeover"
     @Published private(set) var takeoverMode: TakeoverMode
     @Published private(set) var routingMode: RoutingMode
     @Published private(set) var globalProxy: String
@@ -61,14 +61,14 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 旧的内存状态覆盖前一次。注意 saveToPreferences 本身是异步的，
     /// 只把调用放进串行队列并不能串行化完成；这里用 pending 队列等到
     /// 上一次 save+loadFromPreferences 完成后再启动下一次。
-    private let neSaveQueue = DispatchQueue(label: "com.alick.sdp.vpn.save")
+    private let neSaveQueue = DispatchQueue(label: "com.alick.flame.vpn.save")
     private struct PendingSave: @unchecked Sendable {
         let manager: NETunnelProviderManager
         let completion: (Error?) -> Void
     }
     private var pendingSaves: [PendingSave] = []
     private var saveInFlight = false
-    private let logQueue = DispatchQueue(label: "com.alick.sdp.vpn.log", qos: .utility)
+    private let logQueue = DispatchQueue(label: "com.alick.flame.vpn.log", qos: .utility)
     private var onDemandSaveGeneration = 0
     private var wantedSaveGeneration = 0
     /// 关闭代理接管会重启一次隧道；这个 token 用来取消过期的重启，
@@ -270,6 +270,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                         guard let self else { return }
                         if let err {
                             self.note("恢复 OnDemand 失败: \(err.localizedDescription)")
+                            AppDiagLog.log(.error, "vpn", "保存 VPN 偏好失败（恢复 OnDemand）: \(err.localizedDescription)")
                             if wantedGeneration == self.wantedSaveGeneration {
                                 self.autoStart = previousWanted
                                 UserDefaults.standard.set(previousWanted,
@@ -291,12 +292,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 // 会把用户设置的自动连接规则永久删掉。
                 let needSave = mgr.isOnDemandEnabled
                 if needSave { mgr.isOnDemandEnabled = false }
-                let stop = { mgr.connection.stopVPNTunnel() }
+                let stop = {
+                    AppDiagLog.log(.notice, "vpn", "用户请求停止隧道")
+                    mgr.connection.stopVPNTunnel()
+                }
                 if needSave {
                     self.savePreferences(mgr) { [weak self] err in
                         guard let self else { return }
                         if let err {
                             self.note("暂停 OnDemand 失败: \(err.localizedDescription)")
+                            AppDiagLog.log(.error, "vpn", "保存 VPN 偏好失败（暂停 OnDemand）: \(err.localizedDescription)")
                             if wantedGeneration == self.wantedSaveGeneration {
                                 self.autoStart = previousWanted
                                 UserDefaults.standard.set(previousWanted,
@@ -424,11 +429,13 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 把 NEVPNStatus 映射到界面状态。**唯一**改变 `on` 的地方。
     private func apply(status: NEVPNStatus) {
+        let statusChanged = (lastAppliedStatus != status)
         // 刚连上：结束本轮恢复，撤销看门狗、清重试计数与失败文案。
         if status == .connected, lastAppliedStatus != .connected {
             clearWatchdog()
             startAttempts = 0
             failureText = nil
+            AppDiagLog.log(.notice, "vpn", "隧道启动成功并已连接")
         }
         lastAppliedStatus = status
         let connected: Bool
@@ -446,6 +453,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             connected = false; text = "未配置"
         @unknown default:
             connected = false; text = "未知状态"
+        }
+        if statusChanged {
+            AppDiagLog.log(.info, "vpn", "隧道状态变化: \(text) (NEVPNStatus=\(status.rawValue))")
         }
         if on != connected {
             on = connected
@@ -519,6 +529,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                     self.note("等待期间隧道已连接，无需再启动")
                 } else {
                     self.note("等待会话拆除超时，放弃本次启动（请手动重连）")
+                    AppDiagLog.log(.error, "vpn", "隧道启动失败：等待上一会话拆除超时")
                     self.failureText = "连接失败，请手动重连"
                     self.apply(status: target.connection.status)
                 }
@@ -537,9 +548,11 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         do {
             try mgr.connection.startVPNTunnel()
             note("已请求启动（第 \(startAttempts) 次）")
+            AppDiagLog.log(.notice, "vpn", "已请求启动隧道（第 \(startAttempts) 次）")
             armWatchdog(mgr, reason: "启动请求")
         } catch {
             note("启动失败（第 \(startAttempts) 次）: \(error.localizedDescription)")
+            AppDiagLog.log(.error, "vpn", "隧道启动请求失败（第 \(startAttempts) 次）: \(error.localizedDescription)")
             apply(status: mgr.connection.status)
         }
     }
@@ -577,6 +590,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
         if startAttempts >= maxStartAttempts {
             note("看门狗：已启动 \(startAttempts) 次仍未连接（status=\(status.rawValue)），停止重试，请手动重连")
+            AppDiagLog.log(.error, "vpn", "隧道启动失败：已重试 \(startAttempts) 次仍未连接（status=\(status.rawValue)）")
             failureText = "连接失败，请手动重连"
             if status != .disconnected && status != .invalid {
                 mgr.connection.stopVPNTunnel()
@@ -585,6 +599,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
         let nextAttempt = startAttempts + 1
         note("看门狗：启动后 \(Int(Self.connectWatchdog))s 仍无进展（status=\(status.rawValue)），stop 后重试（第 \(nextAttempt) 次）")
+        AppDiagLog.log(.warning, "vpn", "隧道连接超时，准备停止并重试（第 \(nextAttempt) 次）")
         if status == .disconnected || status == .invalid {
             // 请求被系统丢弃、状态已经自行回落：不必 stop，直接重试。
             startTunnel(mgr)
@@ -661,6 +676,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             if let error {
                 note("创建配置失败: \(error.localizedDescription)")
+                AppDiagLog.log(.error, "vpn", "保存 VPN 偏好失败（创建配置）: \(error.localizedDescription)")
                 self.apply(status: .invalid)
                 return
             }
@@ -702,6 +718,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             let key = enabled ? "1:127.0.0.1:\(port):\(bypass.joined(separator: ","))" : "0"
             guard key != lastSyncedSystemWebKey else { return }
             lastSyncedSystemWebKey = key
+            AppDiagLog.log(.info, "vpn", "系统 HTTP/HTTPS 代理开关变更: enabled=\(enabled) port=\(port)")
             HelperGatewayStore.shared.setSystemWebProxy(
                 enabled: enabled,
                 host: "127.0.0.1",
@@ -737,6 +754,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         let key = enabled ? "1:127.0.0.1:\(port)" : "0"
         guard key != lastSyncedSystemSocksKey else { return }
         lastSyncedSystemSocksKey = key
+        AppDiagLog.log(.info, "vpn", "系统 SOCKS 代理开关变更: enabled=\(enabled) port=\(port)")
         Task { @MainActor in
             HelperGatewayStore.shared.setSystemSocksProxy(
                 enabled: enabled,
@@ -781,6 +799,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             if let err {
                 self.note("同步 OnDemand 失败: \(err.localizedDescription)")
+                AppDiagLog.log(.error, "vpn", "保存 VPN 偏好失败（同步 OnDemand）: \(err.localizedDescription)")
             } else if mgr.isOnDemandEnabled != self.onDemand {
                 self.note("OnDemand 回读不一致：期望 \(self.onDemand)，实际 \(mgr.isOnDemandEnabled)")
             } else {
@@ -806,6 +825,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             if let err {
                 self.note("清理旧代理设置失败: \(err.localizedDescription)")
+                AppDiagLog.log(.error, "vpn", "保存 VPN 偏好失败（清理旧代理设置）: \(err.localizedDescription)")
             } else if proto.proxySettings != nil {
                 self.note("旧代理设置回读仍存在：清理未生效")
             } else {
@@ -840,6 +860,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 guard let self else { return }
                 if let err {
                     self.note("应用 OnDemand 失败: \(err.localizedDescription)")
+                    AppDiagLog.log(.error, "vpn", "保存 VPN 偏好失败（应用 OnDemand）: \(err.localizedDescription)")
                     // 只回滚仍是最新一次请求的那个；用户连续切换时不要
                     // 让旧失败覆盖新选择。
                     if generation == self.onDemandSaveGeneration {
@@ -892,6 +913,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
            mgr.connection.status == .connected || mgr.connection.status == .connecting {
             let token = proxyRestartToken
             note("关闭系统代理：重启隧道一次以撤销")
+            AppDiagLog.log(.notice, "vpn", "关闭系统代理，停止并重启隧道以撤销代理设置")
             mgr.connection.stopVPNTunnel()
             restartAfterProxyRemoval(mgr, token: token, attempt: 0)
         }

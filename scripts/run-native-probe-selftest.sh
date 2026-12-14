@@ -30,7 +30,7 @@ for mm in ne/Proxy/VLESS/VLESSHybridKEM.mm; do
     PROBE_OBJS+=("$obj")
 done
 for src in Vendor/QuickJS/quickjs.c Vendor/QuickJS/libregexp.c Vendor/QuickJS/libunicode.c \
-           Vendor/QuickJS/cutils.c Vendor/QuickJS/xsum.c Vendor/QuickJS/sdp_js.c \
+           Vendor/QuickJS/cutils.c Vendor/QuickJS/xsum.c Vendor/QuickJS/flame_js.c \
            Vendor/Zstd/ETZstdShim.c Vendor/Zstd/zstddeclib.c \
            ne/lwip_bridge.c ne/hev_shim.c ne/Proxy/Core/NativeCryptoC.c; do
     obj="build/native-probe-$(basename "$src" .c).o"

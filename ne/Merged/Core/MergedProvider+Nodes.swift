@@ -162,20 +162,21 @@ extension MergedProvider {
         }
         // 策略组自己的 test-url / timeout 优先于全局与节点默认值：把成员目标写进
         // StreamProxyEngine，测速时按节点使用（与 mihomo / Surge 语义一致）。
+        let streamNodeNames = Set(streamNodes.map(\.name))
         for g in profile.proxyGroups {
             if !g.testURL.isEmpty,
                let target = DialerRegistry.ProbeTarget.fromURLString(g.testURL) {
-                for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                for member in g.proxies where streamNodeNames.contains(member) {
                     engine.setProbeTarget(policy: member, target: target)
                 }
             }
             if g.hasExplicitTimeout, g.timeout > 0 {
-                for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                for member in g.proxies where streamNodeNames.contains(member) {
                     engine.setProbeTimeout(policy: member, timeout: TimeInterval(g.timeout))
                 }
             }
             if !g.expectedStatus.isEmpty {
-                for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                for member in g.proxies where streamNodeNames.contains(member) {
                     engine.setProbeExpectedStatus(g.expectedStatus, for: member)
                 }
             }
@@ -342,13 +343,16 @@ extension MergedProvider {
         var hosts = Set<String>()
         func add(_ raw: String?) {
             guard var v = raw?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return }
-            // endpoint 可以是 host:port
-            if let colon = v.lastIndex(of: ":"), !v.hasPrefix("[") {
+            if v.contains("://"), let host = URL(string: v)?.host, !host.isEmpty {
+                v = host
+            } else if v.hasPrefix("["), let close = v.firstIndex(of: "]") {
+                v = String(v[v.index(after: v.startIndex)..<close])
+            } else if let colon = v.lastIndex(of: ":") {
                 let before = v[..<colon]
                 if !before.contains(":") { v = String(before) }
             }
             v = v.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            guard IPv4Address(v) == nil, IPv6Address(v) == nil else { return }
+            guard !v.isEmpty, IPv4Address(v) == nil, IPv6Address(v) == nil else { return }
             hosts.insert(v.lowercased())
         }
         for proxy in profile.proxies {
@@ -361,6 +365,19 @@ extension MergedProvider {
                     if let host = URL(string: text)?.host, !host.isEmpty {
                         add(host)
                     }
+                }
+            } else if lowerType == "wireguard" || lowerType == "wg" {
+                for peer in proxy.mapLists["peers"] ?? [] {
+                    add(peer["endpoint"])
+                    add(peer["server"])
+                    add(peer["host"])
+                }
+            } else if lowerType == "tailscale" || lowerType == "ts" {
+                add(proxy.fields["control-url"])
+                add(proxy.fields["controlURL"])
+            } else if lowerType == "sdp" {
+                for gw in csv(proxy.fields["gateway"]) {
+                    add(gw)
                 }
             }
         }
@@ -911,8 +928,11 @@ extension MergedProvider {
 
     func finishDrain(_ engine: TunnelEngine) {
         drainLock.lock()
+        let before = drainingEngines.count
         drainingEngines.removeAll { $0 === engine }
+        let removed = drainingEngines.count < before
         drainLock.unlock()
+        guard removed else { return }
         Diag.log("merged", "排空结束，停止 \(engine.name)")
         engine.stop()
     }

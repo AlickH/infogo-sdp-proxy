@@ -15,7 +15,7 @@ set -u
 
 GROUP_DIR="$HOME/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy"
 PROFILE="$GROUP_DIR/data/profile.yaml"
-LOG="$GROUP_DIR/sdpne.log"
+LOG="$GROUP_DIR/flame-ne.log"
 SOCKS_PORT=11080
 BACKUP="/tmp/stream-proxy-profile.$$.bak"
 

@@ -33,9 +33,9 @@ extension StreamProxyEngine {
         // iOS 下压到 64 KiB（满载 ~16 MiB）兼顾吞吐与内存红线。
         let defaultHevTcpBufferSize = 65_536
         #endif
-        // 本机拼接缓冲的三档 A/B（P1-4）不需要重新编译：SDP_HEV_TCP_BUFFER 覆盖。
+        // 本机拼接缓冲的三档 A/B（P1-4）不需要重新编译：FLAME_HEV_TCP_BUFFER 覆盖。
         let hevTcpBufferSize = Foundation.ProcessInfo.processInfo
-            .environment["SDP_HEV_TCP_BUFFER"]
+            .environment["FLAME_HEV_TCP_BUFFER"]
             .flatMap(Int.init)
             .map { max(4_096, min($0, 4 * 1024 * 1024)) }
             ?? defaultHevTcpBufferSize
@@ -67,7 +67,13 @@ extension StreamProxyEngine {
             let rc = yamlBytes.withUnsafeBufferPointer { buf in
                 hev_socks5_tunnel_main_from_str(buf.baseAddress, UInt32(buf.count), hevFDValue)
             }
-            self?.DiagLog("hev exited rc=\(rc)")
+            close(hevFDValue)
+            if let self {
+                self.hevLock.lock()
+                if self.hevFD == hevFDValue { self.hevFD = -1 }
+                self.hevLock.unlock()
+                self.DiagLog("hev exited rc=\(rc)")
+            }
         }
         thread.name = "hev-\(name)"
         thread.start()
@@ -77,16 +83,15 @@ extension StreamProxyEngine {
         // Array（repeating: 0），64 MiB 下载要白白分配并清零 ~3 GB 堆内存！
         let bridgeQueue = DispatchQueue(label: "com.alick.flame.hev.bridge", qos: .userInitiated)
         let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+        let bridgeFDValue = fds[1]
         var batch: [Data] = []
         batch.reserveCapacity(64)
-        let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: bridgeQueue)
+        let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFDValue, queue: bridgeQueue)
         source.setEventHandler { [weak self] in
             guard let self, self.running else { return }
-            let fd = self.bridgeFD
-            guard fd >= 0 else { return }
             if let batchHandler = self.outboundBatch {
                 while true {
-                    let n = recv(fd, recvBuf, 65536, MSG_DONTWAIT)
+                    let n = recv(bridgeFDValue, recvBuf, 65536, MSG_DONTWAIT)
                     guard n > 4 else { break }
                     batch.append(Data(bytes: recvBuf.advanced(by: 4), count: n - 4))
                     if batch.count >= 64 {
@@ -100,7 +105,7 @@ extension StreamProxyEngine {
                 }
             } else {
                 while true {
-                    let n = recv(fd, recvBuf, 65536, MSG_DONTWAIT)
+                    let n = recv(bridgeFDValue, recvBuf, 65536, MSG_DONTWAIT)
                     guard n > 4 else { break }
                     let pkt = Data(bytes: recvBuf.advanced(by: 4), count: n - 4)
                     self.outbound?(pkt)
@@ -109,6 +114,7 @@ extension StreamProxyEngine {
         }
         source.setCancelHandler {
             recvBuf.deallocate()
+            close(bridgeFDValue)
         }
         source.resume()
         bridgeSource = source
@@ -225,11 +231,26 @@ extension StreamProxyEngine {
                 }
             }
             guard rc == 0, listen(fd, SOMAXCONN) == 0 else { close(fd); return }
+            hevLock.lock()
+            let stillRunning = running
+            if stillRunning { socksListenFD = fd }
+            hevLock.unlock()
+            guard stillRunning else { close(fd); return }
 
             DiagLog("SOCKS 监听 \(port)")
             while running {
                 let client = accept(fd, nil, nil)
-                guard client >= 0 else { continue }
+                if client < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EBADF || err == EINVAL || !running { break }
+                    if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                        usleep(50_000)
+                        continue
+                    }
+                    usleep(10_000)
+                    continue
+                }
                 // 对端先关时 send 会触发 SIGPIPE，默认动作是终止进程（NE 直接消失）
                 var one: Int32 = 1
                 setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one,
@@ -266,7 +287,7 @@ extension StreamProxyEngine {
                     case .failure:
                         releaseSlot()
                     case .success(let target):
-                        let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.conn.\(client)")
+                        let connQueue = DispatchQueue(label: "com.alick.flame.proxy.conn.\(client)")
                         connQueue.async {
                             weakEngine?.continueAfterSocksHandshake(
                                 client: client,
@@ -281,7 +302,11 @@ extension StreamProxyEngine {
                 }
                 hs.start()
             }
-            close(fd)
+            hevLock.lock()
+            let needClose = (socksListenFD == fd)
+            if needClose { socksListenFD = -1 }
+            hevLock.unlock()
+            if needClose { close(fd) }
         }
     }
 
@@ -433,7 +458,9 @@ extension StreamProxyEngine {
                 directHost = real
             } else if host.hasPrefix(FakeIPPool.networkPrefix) || FakeIPPool.isFakeIPv6String(host) {
                 DiagLog("DIRECT 缺少真实 IP（假地址 \(host)）")
-                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                if !socksSuccessSent {
+                    _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                }
                 return
             } else {
                 directHost = host
@@ -564,7 +591,9 @@ extension StreamProxyEngine {
                     RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
                                              error: e.localizedDescription)
                     log("直连失败 \(directHost):\(port) \(e.localizedDescription)")
-                    _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    if !alreadySent {
+                        _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    }
                     close(relayFD)
                     releaseSlot()
                 }
@@ -584,7 +613,9 @@ extension StreamProxyEngine {
                 remoteAddress: h?.realIP ?? target,
                 country: Self.countryText(for: h?.realIP ?? target))
             RequestLog.shared.finish(failID, bytesIn: 0, bytesOut: 0, error: errMsg)
-            _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            if !socksSuccessSent {
+                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            }
             DiagLog(errMsg)
             return
         }
@@ -601,8 +632,10 @@ extension StreamProxyEngine {
         var sniffed = Data()
         var replied = socksSuccessSent
         if h?.domain == nil, Self.isIPLiteral(target), native is SDPDialer {
-            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            replied = true
+            if !replied {
+                _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                replied = true
+            }
             sniffed = Self.peekFirstBytes(fd: client, max: 1500, timeoutMs: 400)
             if let name = ProtocolSniffer.sniffHost(payload: sniffed, isTCP: true) {
                 dialHost = name
@@ -750,16 +783,19 @@ extension StreamProxyEngine {
                     t?.cancel()
                 }
 
-                func launch(policyName: String, dialer: any ProxyDialer, isPrimary: Bool) {
+                func launch(policyName: String, dialer: any ProxyDialer, isPrimary: Bool,
+                            alreadyReserved: Bool = false) {
                     let attemptStart = Date()
-                    let shouldStart: Bool = {
-                        lock.lock(); defer { lock.unlock() }
-                        guard !settled else { return false }
-                        tried.insert(policyName)
-                        inFlight += 1
-                        return true
-                    }()
-                    guard shouldStart else { return }
+                    if !alreadyReserved {
+                        let shouldStart: Bool = {
+                            lock.lock(); defer { lock.unlock() }
+                            guard !settled else { return false }
+                            tried.insert(policyName)
+                            inFlight += 1
+                            return true
+                        }()
+                        guard shouldStart else { return }
+                    }
                     RequestLog.shared.appendEvent(
                         reqID, category: "Proxy",
                         message: isPrimary
@@ -788,11 +824,15 @@ extension StreamProxyEngine {
                                   let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) else {
                                 return
                             }
-                            // 确认存在可用备选节点后才消耗重试配额，并复核未 settle。
+                            // 同一临界区内原子登记 tried + inFlight + retriesUsed，防止与 .failure 竞态重复拨同一节点或误判 inFlight==0。
                             let reserved: Bool = {
                                 self.lock.lock(); defer { self.lock.unlock() }
-                                guard !self.settled, self.retriesUsed < self.maxRetries else { return false }
+                                guard !self.settled,
+                                      self.retriesUsed < self.maxRetries,
+                                      !self.tried.contains(nextPolicy) else { return false }
                                 self.retriesUsed += 1
+                                self.tried.insert(nextPolicy)
+                                self.inFlight += 1
                                 return true
                             }()
                             guard reserved else { return }
@@ -801,7 +841,7 @@ extension StreamProxyEngine {
                                 message: "Slow handshake (>\(String(format: "%.1f", slowThresholdSec))s), racing「\(policyName)」→「\(nextPolicy)」"
                             )
                             Diag.log("proxy", "\(self.engineName) smart 慢握手切换（>\(String(format: "%.1f", slowThresholdSec))s）\(self.target):\(self.port) \(policyName) → \(nextPolicy)")
-                            self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
+                            self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false, alreadyReserved: true)
                         }
                         lock.lock()
                         slowTimer = timer
@@ -810,10 +850,11 @@ extension StreamProxyEngine {
                     }
 
                     let effectiveDialHost = HostsResolver.proxyTargetHost(for: dialHost)
+                    let protoLabel = dialer.protocolLabel
                     dialer.connectTimed(host: effectiveDialHost, port: port, queue: connQueue,
                                         timing: { [reqID, target, port] ms in
                         RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
-                        Diag.log("timing", "\(target):\(port) 代理就绪=\(ms)ms")
+                        Diag.log(.verbose, "timing", "\(target):\(port) 代理就绪=\(ms)ms")
                     }) { [self] result in
                         if isPrimary { self.cancelSlowTimer() }
                         switch result {
@@ -833,7 +874,7 @@ extension StreamProxyEngine {
                             self.cancelSlowTimer()
                             let totalConnectMs = Int(Date().timeIntervalSince(self.requestStart) * 1000)
                             RequestLog.shared.markConnected(self.reqID, milliseconds: totalConnectMs)
-                            Diag.log("timing", "\(self.target):\(self.port) 节点=\(policyName) connect=\(connectMs)ms")
+                            Diag.log(.verbose, "timing", "\(self.target):\(self.port) 节点=\(policyName) connect=\(connectMs)ms")
                             if !self.alreadyReplied {
                                 _ = send(self.relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                             }
@@ -843,20 +884,28 @@ extension StreamProxyEngine {
                                                     groupName: self.groupName,
                                                     policyName: policyName,
                                                     targetHost: self.target, targetPort: self.port,
-                                                    ruleSource: nil)
+                                                    ruleSource: self.ruleSource,
+                                                    initialBytes: self.initialBytes)
                             let target = self.target
                             let port = self.port
                             let reqID = self.reqID
                             let targetASN = self.targetASN
                             let engineName = self.engineName
                             let releaseSlot = self.releaseSlot
-                            final class NoDataFlag: @unchecked Sendable {
+                            final class RelayStateBox: @unchecked Sendable {
                                 private let lock = NSLock()
-                                private var fired = false
-                                func markFired() { lock.lock(); fired = true; lock.unlock() }
-                                var hasFired: Bool { lock.lock(); defer { lock.unlock() }; return fired }
+                                private var noDataFired = false
+                                private var relayErr: String?
+                                func markNoDataFired() { lock.lock(); noDataFired = true; lock.unlock() }
+                                var hasNoDataFired: Bool { lock.lock(); defer { lock.unlock() }; return noDataFired }
+                                func setError(_ msg: String) {
+                                    lock.lock()
+                                    if relayErr == nil { relayErr = msg }
+                                    lock.unlock()
+                                }
+                                var errorText: String? { lock.lock(); defer { lock.unlock() }; return relayErr }
                             }
-                            let noDataFlag = NoDataFlag()
+                            let relayState = RelayStateBox()
                             relay.onFirstByte = {
                                 let ms = max(1, Int(Date().timeIntervalSince(attemptStart) * 1000))
                                 RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
@@ -864,17 +913,30 @@ extension StreamProxyEngine {
                                     policyName, connectMs: connectMs, host: target, asn: targetASN)
                                 LatencyStore.shared.recordFirstByte(
                                     policyName, firstByteMs: ms, host: target, asn: targetASN)
-                                Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
+                                Diag.log(.verbose, "timing", "\(target):\(port) 首字节=\(ms)ms")
                             }
                             relay.noDataTimeoutSeconds = 8.0
                             relay.onNoDataTimeout = {
-                                noDataFlag.markFired()
+                                relayState.markNoDataFired()
+                                relayState.setError("first_byte_timeout: 8s 无回包")
                                 RequestLog.shared.appendEvent(
                                     reqID, category: "Error",
                                     message: "No response data within 8s timeout [\(policyName)]"
                                 )
-                                Diag.log("proxy", "\(engineName) TCP 建连后 8s 无回包，记录失败样本 \(target):\(port) [\(policyName)]")
+                                ProtocolErrorMetrics.record(protocol: protoLabel, stage: "first_byte_timeout",
+                                                            error: "8s 无回包 [\(policyName)]")
+                                Diag.logRateLimited(.warning, "proxy",
+                                                    key: "nodata|\(protoLabel)|\(policyName)", window: 10,
+                                                    "\(engineName) TCP 建连后 8s 无回包 \(target):\(port) [proto=\(protoLabel) policy=\(policyName)]")
                                 LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
+                            }
+                            relay.onErrorClose = { stage, errMsg, down, up in
+                                let fullErr = "\(stage): \(errMsg)"
+                                relayState.setError(fullErr)
+                                ProtocolErrorMetrics.record(protocol: protoLabel, stage: stage, error: errMsg)
+                                Diag.logRateLimited(.warning, "proxy",
+                                                    key: "relay|\(protoLabel)|\(policyName)|\(stage)", window: 5,
+                                                    "\(engineName) 中继异常中断 \(target):\(port) [proto=\(protoLabel) policy=\(policyName) stage=\(stage) ↑\(up)B ↓\(down)B] \(errMsg)")
                             }
                             RequestLog.shared.setRelayID(reqID, relay.id.uuidString)
                             let httpTap = PlainHTTPPreviewTap(
@@ -924,13 +986,19 @@ extension StreamProxyEngine {
                                 }
                             }
                             relay.onFinish = { down, up in
-                                if up > 0 && down == 0 && !noDataFlag.hasFired {
-                                    Diag.log("proxy", "\(engineName) TCP 发出数据后 0 回包断连，记录失败样本 \(target):\(port) [\(policyName)]")
+                                if up > 0 && down == 0 && !relayState.hasNoDataFired && relayState.errorText == nil {
+                                    relayState.setError("zero_reply_close: 发出 \(up)B 后 0 回包断连")
+                                    ProtocolErrorMetrics.record(protocol: protoLabel, stage: "zero_reply_close",
+                                                                error: "发出 \(up)B 后 0 回包断连 [\(policyName)]")
+                                    Diag.logRateLimited(.warning, "proxy",
+                                                        key: "zeroreply|\(protoLabel)|\(policyName)", window: 10,
+                                                        "\(engineName) TCP 发出数据后 0 回包断连 \(target):\(port) [proto=\(protoLabel) policy=\(policyName)]")
                                     LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
                                 }
-                                httpTap.finish(bytesUp: up, bytesDown: down, error: nil)
+                                let finalErr = relayState.errorText
+                                httpTap.finish(bytesUp: up, bytesDown: down, error: finalErr)
                                 RequestLog.shared.finish(reqID, bytesIn: down,
-                                                         bytesOut: up, error: nil)
+                                                         bytesOut: up, error: finalErr)
                                 LatencyStore.shared.recordTransfer(
                                     policyName, bytesIn: down, bytesOut: up,
                                     durationSec: Date().timeIntervalSince(attemptStart),
@@ -943,40 +1011,46 @@ extension StreamProxyEngine {
                             }
                             NativeRelay.retain(relay)
                             relay.start()
-                            if !self.initialBytes.isEmpty {
-                                _ = httpTap.feedClient(self.initialBytes)
-                                stream.send(self.initialBytes) { _ in }
-                                relay.noteInitialPayloadSent()
-                            }
                         case .failure(let e):
                             LatencyStore.shared.recordFailure(policyName, host: self.target, asn: self.targetASN)
-                            enum Action { case ignore, retry(Set<String>), waitOthers, giveUp }
+                            enum Action { case ignore, tryFailover(Set<String>), waitOthers, giveUp }
                             let action: Action = {
                                 self.lock.lock(); defer { self.lock.unlock() }
                                 self.inFlight = max(0, self.inFlight - 1)
                                 if self.settled { return .ignore }
                                 if self.canFailover, self.retriesUsed < self.maxRetries {
-                                    self.retriesUsed += 1
-                                    return .retry(self.tried)
+                                    return .tryFailover(self.tried)
                                 }
                                 if self.inFlight > 0 { return .waitOthers }
                                 self.settled = true
                                 return .giveUp
                             }()
                             switch action {
-                            case .retry(let excluding):
+                            case .tryFailover(let excluding):
                                 if let groupName = self.groupName,
                                    let failover = self.failover,
                                    let nextPolicy = failover(groupName, self.domainHint ?? self.target,
                                                              self.realIPU32, excluding),
                                    let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) {
-                                    RequestLog.shared.appendEvent(
-                                        self.reqID, category: "Proxy",
-                                        message: "「\(policyName)」failed (\(e.localizedDescription)), switching to「\(nextPolicy)」"
-                                    )
-                                    Diag.log("proxy", "\(self.engineName) smart 透明故障转移 \(self.target):\(self.port) \(policyName) → \(nextPolicy)（\(e.localizedDescription)）")
-                                    self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
-                                    return
+                                    let reserved: Bool = {
+                                        self.lock.lock(); defer { self.lock.unlock() }
+                                        guard !self.settled,
+                                              self.retriesUsed < self.maxRetries,
+                                              !self.tried.contains(nextPolicy) else { return false }
+                                        self.retriesUsed += 1
+                                        self.tried.insert(nextPolicy)
+                                        self.inFlight += 1
+                                        return true
+                                    }()
+                                    if reserved {
+                                        RequestLog.shared.appendEvent(
+                                            self.reqID, category: "Proxy",
+                                            message: "「\(policyName)」failed (\(e.localizedDescription)), switching to「\(nextPolicy)」"
+                                        )
+                                        Diag.log("proxy", "\(self.engineName) smart 透明故障转移 \(self.target):\(self.port) \(policyName) → \(nextPolicy)（\(e.localizedDescription)）")
+                                        self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false, alreadyReserved: true)
+                                        return
+                                    }
                                 }
                                 let shouldClose: Bool = {
                                     self.lock.lock(); defer { self.lock.unlock() }
@@ -985,9 +1059,13 @@ extension StreamProxyEngine {
                                     return true
                                 }()
                                 if shouldClose {
+                                    ProtocolErrorMetrics.record(protocol: protoLabel, stage: "dial",
+                                                                error: e.localizedDescription)
                                     RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
                                                              error: e.localizedDescription)
-                                    Diag.log("proxy", "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) \(e.localizedDescription)")
+                                    Diag.logRateLimited(.warning, "proxy",
+                                                        key: "dial|\(protoLabel)|\(policyName)", window: 5,
+                                                        "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) [proto=\(protoLabel) policy=\(policyName)] \(e.localizedDescription)")
                                     if !self.alreadyReplied {
                                         _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                                     }
@@ -995,9 +1073,13 @@ extension StreamProxyEngine {
                                     self.releaseSlot()
                                 }
                             case .giveUp:
+                                ProtocolErrorMetrics.record(protocol: protoLabel, stage: "dial",
+                                                            error: e.localizedDescription)
                                 RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
                                                          error: e.localizedDescription)
-                                Diag.log("proxy", "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) \(e.localizedDescription)")
+                                Diag.logRateLimited(.warning, "proxy",
+                                                    key: "dial|\(protoLabel)|\(policyName)", window: 5,
+                                                    "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) [proto=\(protoLabel) policy=\(policyName)] \(e.localizedDescription)")
                                 if !self.alreadyReplied {
                                     _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                                 }
@@ -1117,7 +1199,18 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
     private var sendFinished = false
     private var shutdownWriteIssued = false
 
-    var onFailure: ((Error) -> Void)?
+    private var _onFailure: ((Error) -> Void)?
+    var onFailure: ((Error) -> Void)? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return _onFailure
+        }
+        set {
+            lock.lock()
+            _onFailure = newValue
+            lock.unlock()
+        }
+    }
 
     init(connID: UInt64, bridge: LwIPDirectBridge) {
         self.connID = connID
@@ -1190,6 +1283,7 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         let txs = pendingSendHead < pendingSends.count ? Array(pendingSends[pendingSendHead...]) : []
         pendingSends.removeAll()
         pendingSendHead = 0
+        _onFailure = nil
         let graceful = recvEOF && sendFinished
         lock.unlock()
 
@@ -1246,8 +1340,8 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         let txs = pendingSendHead < pendingSends.count ? Array(pendingSends[pendingSendHead...]) : []
         pendingSends.removeAll()
         pendingSendHead = 0
-        let failCb = onFailure
-        onFailure = nil
+        let failCb = _onFailure
+        _onFailure = nil
         lock.unlock()
 
         bridge.removeStream(connID: connID)
@@ -1257,6 +1351,8 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
     }
 
     private func drainSendsOnLwIPQueue() {
+        bridge.beginOutputBatch()
+        defer { bridge.endOutputBatch() }
         while true {
             lock.lock()
             if closed {
@@ -1319,8 +1415,10 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
                     return
                 }
             } else {
+                // lwip_bridge_write 单次最多写 u16_t(65535B)，对 64KiB 块会剩余 1B；
+                // 只要本次 written > 0 就继续循环排空，直到写完或 tcp_sndbuf 满返回 written == 0。
                 lock.unlock()
-                return
+                continue
             }
         }
     }
@@ -1370,12 +1468,15 @@ final class LwIPDirectBridge: @unchecked Sendable {
     private let streamsLock = NSLock()
     private var streams: [UInt64: LwIPTCPStream] = [:]
     private var onOutputPacket: (@Sendable (Data) -> Void)?
+    private var onOutputBatch: (@Sendable ([Data]) -> Void)?
+    private var outputBatchBuf: [Data] = []
+    private var outputBatchDepth = 0
     private var onAcceptConn: (@Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void)?
 
     /// 入站包的突发合并：pump 逐包调 input 时只入队，由 lwIP 串行队列一次灌一批，
-    /// 把每包一次 queue.async 降到每批一次。SDP_LWIP_INPUT_BATCH=0 可回退逐包。
+    /// 把每包一次 queue.async 降到每批一次。FLAME_LWIP_INPUT_BATCH=0 可回退逐包。
     private static let inputBatchEnabled =
-        Foundation.ProcessInfo.processInfo.environment["SDP_LWIP_INPUT_BATCH"] != "0"
+        Foundation.ProcessInfo.processInfo.environment["FLAME_LWIP_INPUT_BATCH"] != "0"
     private static let maxPendingInput = 1024
     private let inputLock = NSLock()
     private var pendingInput: [Data] = []
@@ -1385,18 +1486,56 @@ final class LwIPDirectBridge: @unchecked Sendable {
 
     private init() {}
 
+    func beginOutputBatch() {
+        outputBatchDepth += 1
+    }
+
+    func endOutputBatch() {
+        outputBatchDepth = max(0, outputBatchDepth - 1)
+        if outputBatchDepth == 0 && !outputBatchBuf.isEmpty {
+            let batch = outputBatchBuf
+            outputBatchBuf.removeAll(keepingCapacity: true)
+            onOutputBatch?(batch)
+        }
+    }
+
+    private func emitOutput(_ pkt: Data) {
+        if outputBatchDepth > 0, let batchHandler = onOutputBatch {
+            outputBatchBuf.append(pkt)
+            if outputBatchBuf.count >= 64 {
+                let batch = outputBatchBuf
+                outputBatchBuf.removeAll(keepingCapacity: true)
+                batchHandler(batch)
+            }
+            return
+        }
+        if let batchHandler = onOutputBatch {
+            batchHandler([pkt])
+        } else {
+            onOutputPacket?(pkt)
+        }
+    }
+
     func start(
         mtu: Int,
         onOutput: @escaping @Sendable (Data) -> Void,
+        onOutputBatch: (@Sendable ([Data]) -> Void)? = nil,
         onAccept: @escaping @Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void
     ) {
+        // 同步开放入站排队：避免 startLwIPDirectBridge 刚设 running=true、queue.async 尚未执行时丢弃首包 SYN。
+        inputLock.lock()
+        inputStopped = false
+        pendingInput.removeAll(keepingCapacity: true)
+        inputDrainScheduled = false
+        inputLock.unlock()
+
         queue.async {
-            self.inputLock.lock()
-            self.inputStopped = false
-            self.pendingInput.removeAll(keepingCapacity: true)
-            self.inputDrainScheduled = false
-            self.inputLock.unlock()
+            self.timer?.cancel()
+            self.timer = nil
+            self.outputBatchBuf.removeAll(keepingCapacity: true)
+            self.outputBatchDepth = 0
             self.onOutputPacket = onOutput
+            self.onOutputBatch = onOutputBatch
             self.onAcceptConn = onAccept
             let ctx = Unmanaged.passUnretained(self).toOpaque()
             let rc = lwip_bridge_init(
@@ -1404,7 +1543,7 @@ final class LwIPDirectBridge: @unchecked Sendable {
                 { pkt, len, rawCtx in
                     guard let pkt, len > 0, let rawCtx else { return }
                     let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-                    bridge.onOutputPacket?(Data(bytes: pkt, count: len))
+                    bridge.emitOutput(Data(bytes: pkt, count: len))
                 },
                 { connID, srcIP, srcPort, dstIP, dstPort, isV6, rawCtx in
                     guard let rawCtx else { return }
@@ -1460,9 +1599,16 @@ final class LwIPDirectBridge: @unchecked Sendable {
             self.timer = nil
             lwip_bridge_shutdown()
             self.streamsLock.lock()
+            let activeStreams = Array(self.streams.values)
             self.streams.removeAll()
             self.streamsLock.unlock()
+            for stream in activeStreams {
+                stream.handleErrOnLwIPQueue(code: -1)
+            }
+            self.outputBatchBuf.removeAll(keepingCapacity: false)
+            self.outputBatchDepth = 0
             self.onOutputPacket = nil
+            self.onOutputBatch = nil
             self.onAcceptConn = nil
         }
     }
@@ -1508,7 +1654,9 @@ final class LwIPDirectBridge: @unchecked Sendable {
             let batch = pendingInput
             pendingInput.removeAll(keepingCapacity: true)
             inputLock.unlock()
+            beginOutputBatch()
             for packet in batch { Self.feed(packet) }
+            endOutputBatch()
         }
     }
 
@@ -1548,10 +1696,14 @@ extension StreamProxyEngine {
             mtu: mtu,
             onOutput: { pkt in
                 guard let engine = weakEngine, engine.running else { return }
+                engine.outbound?(pkt)
+            },
+            onOutputBatch: { pkts in
+                guard let engine = weakEngine, engine.running, !pkts.isEmpty else { return }
                 if let batch = engine.outboundBatch {
-                    batch([pkt])
+                    batch(pkts)
                 } else {
-                    engine.outbound?(pkt)
+                    for pkt in pkts { engine.outbound?(pkt) }
                 }
             },
             onAccept: { stream, srcIP, srcPort, dstIP, dstPort, _ in
@@ -1781,12 +1933,28 @@ extension StreamProxyEngine {
                     let relay = ProxyStreamRelay(stream, upstream, isProxy: false,
                                                  groupName: RuleEngine.groupName(fromRule: h?.rule),
                                                  policyName: Self.directPolicy, queue: connQueue)
+                    relay.onErrorClose = { stage, errMsg, down, up in
+                        // 仅记录上游异常（客户端主动 RST 属正常短连接行为，避免噪音）
+                        if stage.hasPrefix("upstream_") {
+                            ProtocolErrorMetrics.record(protocol: "direct", stage: stage, error: errMsg)
+                            Diag.logRateLimited(.warning, "direct",
+                                                key: "lwip-direct-relay|\(stage)", window: 10,
+                                                "lwip-direct 直连中继中断 \(directHost):\(dstPort) [stage=\(stage) ↑\(up)B ↓\(down)B] \(errMsg)")
+                        }
+                    }
                     relay.start {
+                        let fail = relay.terminalFailure
+                        let errText = (fail != nil && fail!.stage.hasPrefix("upstream_"))
+                            ? "\(fail!.stage): \(fail!.error)" : nil
                         RequestLog.shared.finish(reqID, bytesIn: UInt64(max(0, relay.bytesDown)),
-                                                 bytesOut: UInt64(max(0, relay.bytesUp)), error: nil)
+                                                 bytesOut: UInt64(max(0, relay.bytesUp)), error: errText)
                         releaseSlot()
                     }
                 case .failure(let e):
+                    ProtocolErrorMetrics.record(protocol: "direct", stage: "dial", error: e.localizedDescription)
+                    Diag.logRateLimited(.warning, "direct",
+                                        key: "lwip-direct-dial|\(directHost):\(dstPort)", window: 10,
+                                        "lwip-direct 直连失败 \(directHost):\(dstPort) \(e.localizedDescription)")
                     RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: e.localizedDescription)
                     stream.cancel()
                     releaseSlot()
@@ -1819,6 +1987,7 @@ extension StreamProxyEngine {
             localAddress: "\(srcIP):\(srcPort)",
             remoteAddress: h?.realIP ?? target,
             country: Self.countryText(for: h?.realIP ?? target))
+        let protoLabel = native.protocolLabel
         let effectiveTarget = HostsResolver.proxyTargetHost(for: target)
         native.connectTimed(host: effectiveTarget, port: dstPort, queue: connQueue, timing: { ms in
             RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
@@ -1827,12 +1996,27 @@ extension StreamProxyEngine {
             case .success(let upstream):
                 let relay = ProxyStreamRelay(stream, upstream, isProxy: true,
                                              groupName: groupName, policyName: policy, queue: connQueue)
+                relay.onErrorClose = { stage, errMsg, down, up in
+                    if stage.hasPrefix("upstream_") {
+                        ProtocolErrorMetrics.record(protocol: protoLabel, stage: stage, error: errMsg)
+                        Diag.logRateLimited(.warning, "proxy",
+                                            key: "lwip-relay|\(protoLabel)|\(policy)|\(stage)", window: 5,
+                                            "lwip-direct 中继异常中断 \(target):\(dstPort) [proto=\(protoLabel) policy=\(policy) stage=\(stage) ↑\(up)B ↓\(down)B] \(errMsg)")
+                    }
+                }
                 relay.start {
+                    let fail = relay.terminalFailure
+                    let errText = (fail != nil && fail!.stage.hasPrefix("upstream_"))
+                        ? "\(fail!.stage): \(fail!.error)" : nil
                     RequestLog.shared.finish(reqID, bytesIn: UInt64(max(0, relay.bytesDown)),
-                                             bytesOut: UInt64(max(0, relay.bytesUp)), error: nil)
+                                             bytesOut: UInt64(max(0, relay.bytesUp)), error: errText)
                     releaseSlot()
                 }
             case .failure(let e):
+                ProtocolErrorMetrics.record(protocol: protoLabel, stage: "dial", error: e.localizedDescription)
+                Diag.logRateLimited(.warning, "proxy",
+                                    key: "lwip-dial|\(protoLabel)|\(policy)", window: 5,
+                                    "lwip-direct 原生拨号失败 \(target):\(dstPort) [proto=\(protoLabel) policy=\(policy)] \(e.localizedDescription)")
                 RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: e.localizedDescription)
                 stream.cancel()
                 releaseSlot()

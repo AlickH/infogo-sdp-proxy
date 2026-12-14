@@ -148,7 +148,7 @@ enum DnsMessage {
                       let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 memcpy(dst, src, qEnd)
                 dst[2] = (dst[2] | 0x80) & 0xFB     // QR = 1, TC = 0
-                dst[3] = dst[3] & 0xF0              // RCODE = 0 (NOERROR)
+                dst[3] = 0x80                       // RA = 1, RCODE = 0 (NOERROR)
                 dst[6] = 0x00; dst[7] = 0x01        // ANCOUNT = 1
                 dst[8] = 0; dst[9] = 0              // NSCOUNT = 0
                 dst[10] = 0; dst[11] = 0            // ARCOUNT = 0
@@ -185,7 +185,7 @@ enum DnsMessage {
                       let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 memcpy(dst, src, qEnd)
                 dst[2] = (dst[2] | 0x80) & 0xFB     // QR = 1, TC = 0
-                dst[3] = dst[3] & 0xF0              // RCODE = 0 (NOERROR)
+                dst[3] = 0x80                       // RA = 1, RCODE = 0 (NOERROR)
                 dst[6] = 0x00; dst[7] = 0x01        // ANCOUNT = 1
                 dst[8] = 0; dst[9] = 0              // NSCOUNT = 0
                 dst[10] = 0; dst[11] = 0            // ARCOUNT = 0
@@ -228,6 +228,9 @@ enum DnsMessage {
                 memcpy(dst, src, copyLen)
                 dst[2] |= 0x80
                 dst[3] = (dst[3] & 0xF0) | 0x02     // RCODE = 2 (SERVFAIL)
+                if copyLen == 12 {
+                    dst[4] = 0; dst[5] = 0
+                }
                 dst[6] = 0; dst[7] = 0
                 dst[8] = 0; dst[9] = 0
                 dst[10] = 0; dst[11] = 0

@@ -49,7 +49,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private let ipVersion: String
 
     private let queue: DispatchQueue = {
-        let queue = DispatchQueue(label: "com.alick.sdp.hysteria2.swift")
+        let queue = DispatchQueue(label: "com.alick.flame.hysteria2.swift")
         queue.setSpecific(key: Hysteria2SwiftClient.queueKey, value: 1)
         return queue
     }()
@@ -217,7 +217,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                 return
             }
         }
-        if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
+        if let qlog = ProcessInfo.processInfo.environment["FLAME_SWIFT_QUIC_QLOG"],
            !qlog.isEmpty {
             config.qlogPath = qlog
         }
@@ -796,7 +796,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 }
 
 enum Hysteria2SwiftLog {
-    private static let trace = ProcessInfo.processInfo.environment["SDP_HY2_TRACE"] == "1"
+    private static let trace = ProcessInfo.processInfo.environment["FLAME_HY2_TRACE"] == "1"
 
     static func log(_ message: String) {
         Diag.log("hysteria", "swift: \(message)")

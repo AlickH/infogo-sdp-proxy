@@ -187,7 +187,7 @@ rm -f "$WORK/client.log"
 VLESS_SELFTEST_REALITY_PUBKEY="$PUBLIC_KEY" \
 VLESS_SELFTEST_REALITY_SHORTID="$SHORT_ID" \
 VLESS_SELFTEST_SNI="www.apple.com" \
-SDP_REALITY_LOG="$WORK/client.log" \
+FLAME_REALITY_LOG="$WORK/client.log" \
     "$WORK/vless-ws-selftest" plain "$WS_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
     ws 65536 /vlessws 2>> "$WORK/client.log"
 # REALITY 的 ALPN 由服务端决定，而 sing-box 与 xray 的 REALITY 服务端都不选

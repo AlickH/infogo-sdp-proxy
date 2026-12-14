@@ -347,7 +347,7 @@ final class ProcessAttributionService: @unchecked Sendable {
             }
         }
         if bindOK < 0 {
-            fputs("FlameHelper: udp bind \(FlameHelperConstants.pushPort) failed errno=\(errno)\n", stderr)
+            HelperLog.log(.error, "proc", "udp bind \(FlameHelperConstants.pushPort) failed errno=\(errno)")
             close(fd)
             return
         }

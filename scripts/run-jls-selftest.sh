@@ -339,8 +339,8 @@ jls_args() { # port [extra...]
 }
 
 # 客户端 JLS 握手日志（证明线上确实做了 random 认证）。
-export SDP_JLS_LOG="$D/jls-client.log"
-export SDP_REALITY_LOG="$D/reality-client.log"
+export FLAME_JLS_LOG="$D/jls-client.log"
+export FLAME_REALITY_LOG="$D/reality-client.log"
 
 # ── 1. 正向：JLS over AnyTLS 大包矩阵 ───────────────────────────────
 info "1. JLS over AnyTLS（mihomo anytls inbound + jls-config 显式 SNI）"

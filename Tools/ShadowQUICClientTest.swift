@@ -7,7 +7,7 @@ import Foundation
 ///
 /// 环境变量（都可以不设）：
 ///   SQ_UP / SQ_DOWN / SQ_CC   Brutal 速率（如 "20 Mbps"）与拥塞控制
-///   SQ_ZERO_RTT=1             开启 zero-rtt（配合 SDP_SHADOWQUIC_SESSION_DIR）
+///   SQ_ZERO_RTT=1             开启 zero-rtt（配合 FLAME_SHADOWQUIC_SESSION_DIR）
 ///   SQ_SEED_TICKET=1          回显后等到 NewSessionTicket 落盘再退出
 ///   SQ_EXPECT_EARLY=accept|reject  断言第二次连接确实用了 0-RTT
 @main

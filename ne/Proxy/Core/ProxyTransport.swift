@@ -461,7 +461,7 @@ final class NetInterfaceResolver: @unchecked Sendable {
 
     private let cond = NSCondition()
     private let monitor = NWPathMonitor()
-    private let monitorQueue = DispatchQueue(label: "sdp.net.interface")
+    private let monitorQueue = DispatchQueue(label: "com.alick.flame.net.interface")
     private var interfaces: [String: NWInterface] = [:]
     private var started = false
     private var firstPathArrived = false

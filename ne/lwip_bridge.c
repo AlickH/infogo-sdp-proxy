@@ -155,12 +155,14 @@ static err_t on_tcp_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
             uint8_t *buf = stack_buf;
             if (total > sizeof(stack_buf)) {
                 buf = (uint8_t *)malloc(total);
+                if (!buf) {
+                    /* Return ERR_MEM without freeing p so lwIP retries delivery later. */
+                    return ERR_MEM;
+                }
             }
-            if (buf) {
-                pbuf_copy_partial(p, buf, (u16_t)total, 0);
-                g_on_recv(c->id, buf, total, 0, g_ctx);
-                if (buf != stack_buf) free(buf);
-            }
+            pbuf_copy_partial(p, buf, (u16_t)total, 0);
+            g_on_recv(c->id, buf, total, 0, g_ctx);
+            if (buf != stack_buf) free(buf);
         }
     }
     /* Note: tcp_recved() is NOT called here — upper layer calls lwip_bridge_recved()
@@ -175,6 +177,17 @@ static err_t on_tcp_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
     if (!c) return ERR_OK;
     if (g_on_sent) {
         g_on_sent(c->id, len, g_ctx);
+    }
+    return ERR_OK;
+}
+
+static err_t on_tcp_poll(void *arg, struct tcp_pcb *tpcb) {
+    (void)tpcb;
+    bridge_conn_t *c = (bridge_conn_t *)arg;
+    if (!c) return ERR_OK;
+    /* Retry sends stalled on transient ERR_MEM when no unacked segments are in flight. */
+    if (g_on_sent) {
+        g_on_sent(c->id, 0, g_ctx);
     }
     return ERR_OK;
 }
@@ -228,6 +241,7 @@ static err_t on_tcp_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
     tcp_arg(newpcb, c);
     tcp_recv(newpcb, on_tcp_recv);
     tcp_sent(newpcb, on_tcp_sent);
+    tcp_poll(newpcb, on_tcp_poll, 2);
     tcp_err(newpcb, on_tcp_err);
     tcp_nagle_disable(newpcb);
 
@@ -331,6 +345,7 @@ void lwip_bridge_shutdown(void) {
                 tcp_arg(pcb, NULL);
                 tcp_recv(pcb, NULL);
                 tcp_sent(pcb, NULL);
+                tcp_poll(pcb, NULL, 0);
                 tcp_err(pcb, NULL);
                 tcp_abort(pcb);
             }
@@ -456,6 +471,7 @@ void lwip_bridge_close(uint64_t conn_id) {
         tcp_arg(pcb, NULL);
         tcp_recv(pcb, NULL);
         tcp_sent(pcb, NULL);
+        tcp_poll(pcb, NULL, 0);
         tcp_err(pcb, NULL);
         if (tcp_close(pcb) != ERR_OK) {
             tcp_abort(pcb);
@@ -474,6 +490,7 @@ void lwip_bridge_abort(uint64_t conn_id) {
         tcp_arg(pcb, NULL);
         tcp_recv(pcb, NULL);
         tcp_sent(pcb, NULL);
+        tcp_poll(pcb, NULL, 0);
         tcp_err(pcb, NULL);
         tcp_abort(pcb);
     }

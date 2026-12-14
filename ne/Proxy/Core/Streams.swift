@@ -28,7 +28,7 @@ final class SocketStream: ByteStream {
 
     func closeWrite() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            conn.send(content: nil, contentContext: .defaultMessage, isComplete: true,
+            conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
                       completion: .contentProcessed { _ in cont.resume() })
         }
     }
@@ -93,8 +93,8 @@ func relay(_ a: ByteStream, _ b: ByteStream) async {
         group.addTask { await pipe(sb, sa) }
         await group.waitForAll()
     }
-    // 给对端一点时间把已发送的数据排空，避免 cancel 丢弃尾部数据
-    try? await Task.sleep(nanoseconds: 400_000_000)
+    // 给最后一个 FIN 短暂排空窗口，避免 cancel 过早发 RST 截断尾部数据
+    try? await Task.sleep(nanoseconds: 50_000_000)
     a.cancel(); b.cancel()
 }
 
@@ -212,6 +212,7 @@ private func pipe(_ from: ByteStream, _ to: ByteStream) async {
     // 接收和发送分开：接收循环在有界缓冲内不等待上一次 send 完成，允许在途多个
     // chunk（避免高 RTT 链路吞吐退化成 chunk/RTT），满队时施加背压绝不丢字节。
     let channel = BoundedDataChannel(capacity: 16)
+    nonisolated(unsafe) let source = from
     nonisolated(unsafe) let target = to
     let writer = Task { @Sendable in
         do {
@@ -220,6 +221,7 @@ private func pipe(_ from: ByteStream, _ to: ByteStream) async {
             }
         } catch {
             channel.finish()
+            source.cancel()
         }
     }
     do {
@@ -257,10 +259,14 @@ func readHTTPHeaders(_ s: ByteStream, limit: Int = 65536,
     defer { watchdog?.cancel() }
 
     var buf = Data()
+    let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
     while buf.count < limit {
         guard let chunk = try await s.receive(max: 4096) else { break }
         buf.append(chunk)
-        if buf.range(of: Data([0x0D,0x0A,0x0D,0x0A])) != nil { break }
+        if buf.range(of: sep) != nil { return buf }
+    }
+    if !buf.isEmpty && buf.range(of: sep) == nil {
+        throw GatewayError.connect("HTTP 请求头不完整或超过上限(\(limit)B)")
     }
     return buf
 }

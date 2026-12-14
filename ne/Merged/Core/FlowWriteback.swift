@@ -31,7 +31,7 @@ final class FlowWriteback {
 
     private let write: Writer
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "com.alick.sdp.flow.writeback", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.alick.flame.flow.writeback", qos: .userInitiated)
     private var pending: [Data] = []
     private var pendingAF: [NSNumber] = []
     /// 游程编码的引擎归属（仅在罕见写回失败路径使用），避免每包复制/持有 String。

@@ -854,7 +854,7 @@ private final class SocketPairBridge: @unchecked Sendable {
 
     private let fd: Int32
     private let base: ProxyStream
-    private let io = DispatchQueue(label: "com.alick.sdp.reality.bridge")
+    private let io = DispatchQueue(label: "com.alick.flame.reality.bridge")
     private var readSource: DispatchSourceRead?
     private var readSuspended = false
     private var writeSource: DispatchSourceWrite?

@@ -546,7 +546,7 @@ final class OVPNTransport: @unchecked Sendable {
     /// 按共享 NetOptions 语义绑定到 NWParameters.requiredInterface
     ///（回环 / 未指定目的地跳过绑定，与其它协议一致）。
     private let net: NetOptions
-    private let queue = DispatchQueue(label: "sdp.ovpn.transport")
+    private let queue = DispatchQueue(label: "com.alick.flame.ovpn.transport")
     private let condition = NSCondition()
 
     private var conn: NWConnection?
@@ -1547,7 +1547,7 @@ final class OVPNProbe: @unchecked Sendable {
 final class OVPNClient: @unchecked Sendable {
     private let config: OVPNClientConfiguration
     private let engineName: String
-    private let queue = DispatchQueue(label: "sdp.ovpn.client")
+    private let queue = DispatchQueue(label: "com.alick.flame.ovpn.client")
     private let stopCondition = NSCondition()
 
     private var stopped = false
@@ -1646,7 +1646,7 @@ final class OVPNClient: @unchecked Sendable {
             let seq = txPackets
             stateLock.unlock()
             if seq <= 8 || seq % 2000 == 0 {
-                Diag.log("openvpn", "\(engineName) 发送 #\(seq) \(packet.count)B keyID=\(channel.keyID)")
+                Diag.log(.verbose, "openvpn", "\(engineName) 发送 #\(seq) \(packet.count)B keyID=\(channel.keyID)")
             }
         } catch {
             Diag.log("openvpn", "\(engineName) 加密失败：\(error.localizedDescription)")

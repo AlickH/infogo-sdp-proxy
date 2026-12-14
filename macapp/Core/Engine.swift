@@ -29,7 +29,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
     private var sessionTimer: DispatchSourceTimer?
     private let logLock = NSLock()
     private var logs: [String] = []
-    private let logIOQueue = DispatchQueue(label: "com.infogo.sdp.engine.log", qos: .utility)
+    private let logIOQueue = DispatchQueue(label: "com.alick.flame.engine.log", qos: .utility)
 
     init(cfgPath: String = SDPConfig.defaultPath) {
         self.cfgPath = cfgPath
@@ -55,6 +55,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
 
     func log(_ s: String) {
         let now = Date()
+        AppDiagLog.log(.info, "sdp", s)
         logIOQueue.async { [weak self] in
             guard let self else { return }
             let line = "\(Self.df.string(from: now)) \(s)"
@@ -62,44 +63,12 @@ final class Engine: ObservableObject, @unchecked Sendable {
             self.logs.append(line)
             if self.logs.count > 300 { self.logs.removeFirst(self.logs.count - 300) }
             self.logLock.unlock()
-            self.appendToFile(line)
             self.logChanged.send(())
         }
     }
 
     private var logPath: String {
-        // 日志与配置同目录（App Group 容器内）
-        let dir = (cfgPath as NSString).deletingLastPathComponent
-        return (dir.isEmpty ? SharedStore.configPath : dir + "/app.log")
-    }
-
-    private var logFileBytes = -1
-    private let logFileLimit = 5 * 1024 * 1024
-
-    private func appendToFile(_ line: String) {
-        let path = logPath
-        let fm = FileManager.default
-        if logFileBytes < 0 {
-            logFileBytes = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int ?? 0
-        }
-        if logFileBytes > logFileLimit {
-            // 超过 5MB 滚动：保留一份 .1，过大则直接清掉
-            let backup = path + ".1"
-            try? fm.removeItem(atPath: backup)
-            if logFileBytes > logFileLimit * 2 {
-                try? fm.removeItem(atPath: path)
-            } else {
-                try? fm.moveItem(atPath: path, toPath: backup)
-            }
-            logFileBytes = 0
-        }
-        let data = Data((line + "\n").utf8)
-        if let h = FileHandle(forWritingAtPath: path) {
-            h.seekToEndOfFile(); h.write(data); h.closeFile()
-        } else {
-            try? data.write(to: URL(fileURLWithPath: path))
-        }
-        logFileBytes += data.count
+        SharedStore.appLogPath
     }
 
     static let df: DateFormatter = {
@@ -130,7 +99,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
 
     private func startTimers() {
         stopTimers()
-        let queue = DispatchQueue(label: "sdp.timers")
+        let queue = DispatchQueue(label: "com.alick.flame.timers")
 
         let st = DispatchSource.makeTimerSource(queue: queue)
         st.schedule(deadline: .now() + 60, repeating: 60)

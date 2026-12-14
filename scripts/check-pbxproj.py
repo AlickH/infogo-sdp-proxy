@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""检查 SDP.xcodeproj/project.pbxproj 与 project.yml 是否一致（只读）。
+"""检查 Flame.xcodeproj/project.pbxproj 与 project.yml 是否一致（只读）。
 
 为什么需要它：pbxproj 是 gitignore 的生成物、由人手工维护，而 project.yml 是
 唯一可重建的描述。两者一旦脱节，表现为「project.yml 里有、工程里没有，编译
@@ -186,7 +186,7 @@ def parse_project_yml(path):
 
 def main():
     parser = argparse.ArgumentParser(description="检查 pbxproj 与 project.yml 一致性")
-    parser.add_argument("--project", default="SDP.xcodeproj/project.pbxproj")
+    parser.add_argument("--project", default="Flame.xcodeproj/project.pbxproj")
     parser.add_argument("--spec", default="project.yml")
     parser.add_argument("--uuid", action="append", default=[],
                         help="打印 角色:路径 的确定性 UUID，可重复")

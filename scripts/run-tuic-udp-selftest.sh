@@ -122,7 +122,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
 
 for stack in swift network; do
     TUIC_TEST_UUID="$UUID" TUIC_TEST_STACK="$stack" \
-    SDP_SWIFT_QUIC_QLOG="$D/qlog-$stack.jsonl" \
+    FLAME_SWIFT_QUIC_QLOG="$D/qlog-$stack.jsonl" \
         "$D/probe"
 done
 echo "PASS TUIC（swift + network）"

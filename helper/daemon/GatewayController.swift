@@ -425,7 +425,7 @@ final class GatewayController: @unchecked Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("pfctl: Use of -f") && !$0.hasPrefix("present in") && !$0.hasPrefix("See /etc/pf.conf") }
             .joined(separator: "; ")
-        fputs("FlameHelper: pfctl load anchor failed (rc=\(exitCode)): \(trimmed)\n", stderr)
+        HelperLog.log(.error, "gateway", "pfctl load anchor failed (rc=\(exitCode)): \(trimmed)")
         return trimmed.isEmpty ? "exit \(exitCode)" : trimmed
     }
 

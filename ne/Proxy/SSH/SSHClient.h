@@ -1,5 +1,5 @@
-#ifndef SDP_SSH_CLIENT_H
-#define SDP_SSH_CLIENT_H
+#ifndef FLAME_SSH_CLIENT_H
+#define FLAME_SSH_CLIENT_H
 
 #import <Foundation/Foundation.h>
 

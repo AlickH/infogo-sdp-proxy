@@ -17,7 +17,7 @@ LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchService
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> 构建（Release）"
-    xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
+    xcodebuild build -project Flame.xcodeproj -scheme Flame -configuration Release \
         -derivedDataPath "$DERIVED" | tail -3
 fi
 
