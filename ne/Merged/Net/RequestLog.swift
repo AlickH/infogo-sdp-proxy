@@ -440,7 +440,7 @@ final class RequestLog: @unchecked Sendable {
         }
         if let localAddress, let port = Self.port(of: localAddress) {
             Self.pushPortToHelper(port)
-            Self.snapshotProcess(id: id, sourcePort: port)
+            Self.snapshotProcess(id: id, sourcePort: port, allowLazyBackfill: true)
         }
         return id
     }
@@ -802,16 +802,33 @@ final class RequestLog: @unchecked Sendable {
     /// 建连时按源端口向 helper 查一次并写进 entry，界面不再用当前端口反查。
     /// helper 的 UDP 推送在 `begin` 已发出，这里只做异步读取；失败保持为空，
     /// 不阻塞数据面，也不影响后续 helper 映射回退。
-    private static func snapshotProcess(id: UUID, sourcePort: UInt16) {
+    private static func snapshotProcess(id: UUID, sourcePort: UInt16, allowLazyBackfill: Bool = false) {
         guard sourcePort > 0 else { return }
         if let info = HelperProcessLookup.cached(sourcePort: sourcePort) {
             RequestLog.shared.applyProcessInfo(id, info: info)
             return
         }
         HelperProcessLookup.request(sourcePort: sourcePort) { info in
-            guard let info else { return }
-            RequestLog.shared.applyProcessInfo(id, info: info)
+            if let info {
+                RequestLog.shared.applyProcessInfo(id, info: info)
+                return
+            }
+            guard allowLazyBackfill else { return }
+            // 启动瞬间或并发高峰时 Helper 扫描可能滞后；对存活连接 350ms 后补查一次。
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(350)) {
+                guard RequestLog.shared.needsProcessBackfill(id) else { return }
+                HelperProcessLookup.request(sourcePort: sourcePort) { lateInfo in
+                    guard let lateInfo else { return }
+                    RequestLog.shared.applyProcessInfo(id, info: lateInfo)
+                }
+            }
         }
+    }
+
+    private func needsProcessBackfill(_ id: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id], let entry = ring[i] else { return false }
+        return entry.processName == nil && entry.processPath == nil
     }
 
     private func applyProcessInfo(_ id: UUID, info: HelperProcessLookup.ProcessInfo) {
@@ -1111,14 +1128,25 @@ enum HelperProcessLookup {
                     return
                 }
                 // Helper 节流延迟扫描（5~10ms）叠加 netstat 耗时可能略超 18ms，
-                // 补一次短重试（+25ms），仍远低于 pendingProcessTimeout(120ms)。
+                // 补一次短重试（+25ms）；若 Happy Eyeballs 并发触发两轮扫描（~60~75ms），
+                // 再补一次 +45ms（总计 ~88ms，仍低于 pendingProcessTimeout 120ms）。
                 lookupQueue.asyncAfter(deadline: .now() + .milliseconds(25)) {
                     if let hit = cached(sourcePort: sourcePort) {
                         finishRequest(port: sourcePort, info: hit)
                         return
                     }
-                    finishRequest(port: sourcePort,
-                                  info: fetchPortAndLookup(sourcePort: sourcePort))
+                    if let info = fetchPortAndLookup(sourcePort: sourcePort) {
+                        finishRequest(port: sourcePort, info: info)
+                        return
+                    }
+                    lookupQueue.asyncAfter(deadline: .now() + .milliseconds(45)) {
+                        if let hit = cached(sourcePort: sourcePort) {
+                            finishRequest(port: sourcePort, info: hit)
+                            return
+                        }
+                        finishRequest(port: sourcePort,
+                                      info: fetchPortAndLookup(sourcePort: sourcePort))
+                    }
                 }
             }
         }
@@ -1128,9 +1156,9 @@ enum HelperProcessLookup {
     /// 在客户端 socket 被 RST 销毁前扫出源端口对应的进程。
     ///
     /// 命中缓存、未启用进程归因或 Helper 离线时零延迟立即执行 `send`；
-    /// 否则在拿到进程信息或超时（默认 60ms）时仅执行一次 `send`。
+    /// 否则在拿到进程信息或超时（默认 100ms）时仅执行一次 `send`。
     static func deferRejectReply(sourcePort: UInt16?,
-                                 timeoutMs: Int = 60,
+                                 timeoutMs: Int = 100,
                                  send: @escaping @Sendable () -> Void) {
         guard let port = sourcePort, port > 0,
               helperAvailable,
@@ -1360,7 +1388,7 @@ enum HelperProcessLookup {
     static func lookup(sourcePort: UInt16) -> ProcessInfo? { nil }
     static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? { nil }
     static func deferRejectReply(sourcePort: UInt16?,
-                                 timeoutMs: Int = 60,
+                                 timeoutMs: Int = 100,
                                  send: @escaping @Sendable () -> Void) {
         send()
     }

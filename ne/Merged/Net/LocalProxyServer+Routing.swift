@@ -448,7 +448,7 @@ extension LocalProxyServer {
                                            country: rejectedIP.flatMap { StreamProxyEngine.countryText(for: $0) },
                                            isLocalProxy: true)
             if let srcPort, srcPort > 0, HelperProcessLookup.cached(sourcePort: srcPort) == nil {
-                _ = await HelperProcessLookup.lookupAsync(sourcePort: srcPort, timeoutMilliseconds: 60)
+                _ = await HelperProcessLookup.lookupAsync(sourcePort: srcPort, timeoutMilliseconds: 100)
             }
             throw LocalProxyError.rejected(effective)
         }
