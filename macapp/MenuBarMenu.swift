@@ -605,7 +605,8 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         }()
         let subtitle: String
         if isSelect {
-            subtitle = picked ?? group.proxies.first ?? "未选"
+            let target = picked ?? group.proxies.first ?? "未选"
+            subtitle = "手动选择：\(target)"
         } else if !forced.isEmpty {
             subtitle = "强制：\(forced)"
         } else if let picked {
