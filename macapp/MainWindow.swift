@@ -155,6 +155,7 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
     private var didSetInitialSidebarWidth = false
     private var toolbarKVO: NSKeyValueObservation?
     private var toolbarCancellables = Set<AnyCancellable>()
+    private var windowCancellables = Set<AnyCancellable>()
     private var selectionCancellable: AnyCancellable?
     private nonisolated(unsafe) var preCommitObserver: CFRunLoopObserver?
     private var needsSidebarToolbarSync = false
@@ -269,7 +270,7 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
         updateSidebarToggleButtonPosition()
     }
 
-    private func updateSidebarToggleButtonPosition() {
+    private func updateSidebarToggleButtonPosition(fullScreenOverride: Bool? = nil) {
         guard let host = sidebarToggleHostView,
               let window = view.window,
               let closeButton = window.standardWindowButton(.closeButton),
@@ -281,16 +282,24 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
             state.isSidebarCollapsed = isCollapsed
         }
 
+        let isFullScreen = fullScreenOverride ?? window.styleMask.contains(.fullScreen)
         let buttonSize: CGFloat = 38
-        let minX = zoomButton.frame.maxX + 10
+        let minX: CGFloat = isFullScreen ? 12 : (zoomButton.frame.maxX + 10)
         let targetX: CGFloat
         if isCollapsed {
-            targetX = zoomButton.frame.maxX + 12
+            // 全屏状态下红绿灯不在工具栏左侧占位，工具栏的 40pt 透明 `.navigation` 占位从最左端开始；
+            // 若继续按 `zoomButton.frame.maxX + 12` 定位，按钮会右偏并覆盖页面标题。
+            targetX = isFullScreen ? 12 : (zoomButton.frame.maxX + 12)
         } else {
             let sidebarWidth = splitView.arrangedSubviews.first?.frame.width ?? 210
             targetX = max(minX, sidebarWidth - buttonSize - 8)
         }
-        let targetY = round(closeButton.frame.midY - buttonSize / 2)
+        let targetY: CGFloat
+        if isFullScreen && titlebarView.bounds.height > 0 {
+            targetY = round(titlebarView.bounds.midY - buttonSize / 2)
+        } else {
+            targetY = round(closeButton.frame.midY - buttonSize / 2)
+        }
         let newFrame = NSRect(x: round(targetX), y: targetY, width: buttonSize, height: buttonSize)
         if host.frame != newFrame {
             host.frame = newFrame
@@ -348,6 +357,37 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
             .sink { [weak self] _ in
                 self?.scheduleSidebarToolbarSync()
             }
+
+        windowCancellables.removeAll()
+        NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification, object: window)
+            .sink { [weak self] _ in
+                self?.updateSidebarToggleButtonPosition(fullScreenOverride: true)
+            }
+            .store(in: &windowCancellables)
+
+        NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification, object: window)
+            .sink { [weak self] _ in
+                self?.updateSidebarToggleButtonPosition(fullScreenOverride: true)
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateSidebarToggleButtonPosition()
+                }
+            }
+            .store(in: &windowCancellables)
+
+        NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification, object: window)
+            .sink { [weak self] _ in
+                self?.updateSidebarToggleButtonPosition(fullScreenOverride: false)
+            }
+            .store(in: &windowCancellables)
+
+        NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification, object: window)
+            .sink { [weak self] _ in
+                self?.updateSidebarToggleButtonPosition(fullScreenOverride: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateSidebarToggleButtonPosition()
+                }
+            }
+            .store(in: &windowCancellables)
     }
 
     private func scheduleSidebarToolbarSync() {
