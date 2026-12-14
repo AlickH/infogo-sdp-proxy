@@ -50,22 +50,20 @@ struct HelperServiceSheet: View {
 
             gatewayCard
 
-            HStack {
-                if store.isHelperRunning && store.helperPID > 0 {
+            if store.isHelperRunning && store.helperPID > 0 {
+                HStack {
                     Text("PID \(store.helperPID) · v\(store.helperVersion)")
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                    Spacer()
                 }
-                Spacer()
-                Button("完成", action: onClose)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                .padding(.top, 2)
             }
-            .padding(.top, 2)
         }
         .padding(16)
-        .frame(width: 448)
+        .sheetChrome(confirmTitle: "完成", onCancel: onClose, onConfirm: onClose)
+        .frame(width: 460)
         .onAppear {
             store.addDetailObserver()
             attribution.addObserver()

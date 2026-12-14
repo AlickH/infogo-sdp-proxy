@@ -89,6 +89,9 @@ struct CaptureHubPane: View {
                 ToolbarItem(placement: .principal) {
                     CaptureHubSegmentedControl(model: tabModel)
                 }
+                if #available(macOS 26.0, *) {
+                    ToolbarSpacer(.flexible)
+                }
                 ToolbarItem(placement: .primaryAction) {
                     CaptureRefreshToolbarLeaf(tabModel: tabModel, filterModel: filterModel)
                 }

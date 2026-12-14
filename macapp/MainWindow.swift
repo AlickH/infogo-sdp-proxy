@@ -586,6 +586,7 @@ struct MainDetailView: View {
             }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
+            .modifier(BreakpointToolbarModifier())
             .onChange(of: nav.path) {
                 pageFade = 0.55
                 withAnimation(.easeOut(duration: 0.22)) { pageFade = 1 }
@@ -720,9 +721,6 @@ struct MainDetailView: View {
                 }
             }
         }
-        ToolbarItem(placement: .primaryAction) {
-            BreakpointToolbarLeaf()
-        }
         switch selection {
         case .overview:
             ToolbarItem(placement: .primaryAction) {
@@ -770,8 +768,8 @@ struct MainDetailView: View {
             }
 
         case .requests, .capture, .logs:
-            // 请求页 / 抓包页 / 日志页由各自子视图或自动轮询管理工具栏。
-            ToolbarItem(placement: .primaryAction) { EmptyView() }
+            // 请求页 / 抓包页 / 日志页由各自子视图管理工具栏，不额外插占位项避免拉偏按钮对齐。
+            ToolbarItemGroup(placement: .primaryAction) {}
 
         case .policy:
             ToolbarItem(placement: .primaryAction) {

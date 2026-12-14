@@ -167,7 +167,7 @@ struct GeneralPane: View {
                     .frame(width: 520, height: 440)
             case .geoip:
                 GeoIPSettingsPage(nav: nav)
-                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
                     .frame(width: 520, height: 480)
             case .item(let kind):
                 GeneralItemDetailPage(kind: kind, nav: nav, onDismiss: { activeSheet = nil })
@@ -983,7 +983,7 @@ private struct GeneralListDetailPage: View {
         }
 
         if let onDismiss {
-            form.sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+            form.sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
         } else {
             form.navigationTitle(title)
         }
@@ -1055,7 +1055,7 @@ private struct GeneralChoiceDetailPage: View {
         .formStyle(.grouped)
 
         if let onDismiss {
-            form.sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+            form.sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
         } else {
             form.navigationTitle(title)
         }
@@ -2121,7 +2121,7 @@ private struct GeneralRoutingListsSheet: View {
             }
             .formStyle(.grouped)
         }
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 
     private func count(for t: Tab) -> Int {
@@ -2174,7 +2174,7 @@ private struct GeneralEncryptedDNSSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -2236,7 +2236,7 @@ private struct GeneralHostsAndDNSSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -2297,7 +2297,7 @@ private struct GeneralFakeIPAndHijackSheet: View {
             }
             .formStyle(.grouped)
         }
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -2522,7 +2522,7 @@ private struct GeneralIPv6Sheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -2754,7 +2754,7 @@ private struct GeneralProtocolSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -2827,7 +2827,7 @@ private struct GeneralSniffBypassSheet: View {
             }
             .formStyle(.grouped)
         }
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 
     private func count(for t: Tab) -> Int {
@@ -3528,7 +3528,7 @@ struct AgentSkillSettingsSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
         .id(store.activeID)
     }
 }

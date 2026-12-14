@@ -513,6 +513,19 @@ final class BreakpointStore: ObservableObject {
     static let shared = BreakpointStore()
 
     @Published private(set) var pending: [BreakpointPendingInfo] = []
+    @Published private(set) var hasEnabledRules: Bool = MITMSettings.breakpointEntries.contains(where: \.enabled)
+
+    var shouldShowToolbarButton: Bool {
+        hasEnabledRules || !pending.isEmpty
+    }
+
+    func syncEnabledRules() {
+        let enabled = MITMSettings.breakpointEntries.contains(where: \.enabled)
+        if hasEnabledRules != enabled {
+            hasEnabledRules = enabled
+        }
+        if enabled { refresh() }
+    }
 
     private var timer: Timer?
     private var observerCount = 0
@@ -541,8 +554,12 @@ final class BreakpointStore: ObservableObject {
     }
 
     func refresh() {
+        let enabled = MITMSettings.breakpointEntries.contains(where: \.enabled)
+        if hasEnabledRules != enabled {
+            hasEnabledRules = enabled
+        }
         // 无启用断点规则且无挂起时不空轮询（1 秒定时器本身仅做本地检查）。
-        guard MITMSettings.breakpointEntries.contains(where: \.enabled) || !pending.isEmpty else { return }
+        guard enabled || !pending.isEmpty else { return }
         guard !inFlight else { return }
         inFlight = true
         MergedTunnel.fetchMITMBreakpoints { [weak self] data in
@@ -560,6 +577,22 @@ final class BreakpointStore: ObservableObject {
     func resolve(_ decision: BreakpointDecisionPayload) {
         MergedTunnel.resolveMITMBreakpoint(decision: decision) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
+        }
+    }
+}
+
+/// 按需挂载全局断点工具栏按钮：仅在启用了断点规则或存在挂起断点时才插入工具栏，
+/// 平时不占工具栏槽位，也不触发 MainDetailView 重绘。
+struct BreakpointToolbarModifier: ViewModifier {
+    @ObservedObject private var store = BreakpointStore.shared
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            if store.shouldShowToolbarButton {
+                ToolbarItem(placement: .primaryAction) {
+                    BreakpointToolbarLeaf()
+                }
+            }
         }
     }
 }
@@ -820,9 +853,9 @@ private struct BreakpointEditorSheet: View {
 struct RequestsPane: View {
     @State private var search = ""
     @State private var searchOpen = false
-    /// 控制工具栏作用域控件是否收拢为下拉菜单：
-    /// 进入搜索时立刻收拢，退出搜索时等系统 NSSearchToolbarItem 收起动画完成（260ms）后再恢复 5 段式，
-    /// 避免收起动画中途 5 段式提前展开撞上未缩完的搜索框而闪烁。
+    /// 仅在窄窗口（< 960pt）展开搜索时才收拢 5 段式分段控件，
+    /// 正常/宽窗口展开收起搜索不拆装 .principal 控件，避免打断系统搜索框液态玻璃动画。
+    @State private var isNarrowWindow = false
     @State private var compactScopeToolbar = false
     @State private var expandScopeTask: Task<Void, Never>?
     @State private var scopeModel = RequestsScopeModel()
@@ -850,6 +883,19 @@ struct RequestsPane: View {
             )
         }
         .clipped()
+        .onGeometryChange(for: Bool.self) { proxy in
+            proxy.size.width < 960
+        } action: { narrow in
+            guard isNarrowWindow != narrow else { return }
+            isNarrowWindow = narrow
+            if !narrow && compactScopeToolbar {
+                expandScopeTask?.cancel()
+                compactScopeToolbar = false
+            } else if narrow && searchOpen && !compactScopeToolbar {
+                expandScopeTask?.cancel()
+                compactScopeToolbar = true
+            }
+        }
         .navigationTitle("最近请求")
         .searchable(text: $search,
                     isPresented: $searchOpen,
@@ -865,6 +911,9 @@ struct RequestsPane: View {
                     RequestsScopeSegmentedControl(model: scopeModel)
                 }
             }
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.flexible)
+            }
             ToolbarItem(placement: .primaryAction) {
                 RequestsFilterToolbarLeaf(filterModel: filterModel)
             }
@@ -872,13 +921,17 @@ struct RequestsPane: View {
         .onChange(of: searchOpen) { _, open in
             expandScopeTask?.cancel()
             if open {
-                compactScopeToolbar = true
+                if isNarrowWindow {
+                    compactScopeToolbar = true
+                }
             } else {
-                search = ""
-                expandScopeTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(260))
-                    guard !Task.isCancelled, !searchOpen else { return }
-                    compactScopeToolbar = false
+                if !search.isEmpty { search = "" }
+                if compactScopeToolbar {
+                    expandScopeTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(260))
+                        guard !Task.isCancelled, !searchOpen else { return }
+                        compactScopeToolbar = false
+                    }
                 }
             }
         }

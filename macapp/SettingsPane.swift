@@ -693,7 +693,7 @@ private struct SettingsRequestLimitSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -744,7 +744,7 @@ private struct SettingsLogLevelSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
     }
 }
 
@@ -875,23 +875,23 @@ struct MITMSettingsPage: View {
                 caCertificateSheet
             case .scope:
                 MITMScopePage(nav: nav, isSheet: true)
-                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
                     .frame(width: 560, height: 480)
             case .serverCerts:
                 MITMServerCertsPage(nav: nav, isSheet: true)
-                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
                     .frame(width: 560, height: 440)
             case .rewrite(let category):
                 MITMRewriteCategoryPage(category: category, nav: nav, isSheet: true)
-                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
                     .frame(width: 580, height: 460)
             case .scripts:
                 MITMScriptsPage(nav: nav, isSheet: true)
-                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
                     .frame(width: 600, height: 500)
             case .breakpoints:
                 MITMBreakpointsPage(nav: nav, isSheet: true)
-                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
                     .frame(width: 620, height: 480)
             }
         }
@@ -1252,7 +1252,7 @@ struct MITMSettingsPage: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+        .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
         .frame(width: 500, height: 240)
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
         .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
@@ -1396,23 +1396,25 @@ struct MITMSettingsPage: View {
     }
 
     private var p12ExportSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("导出 .p12 证书")
-                .font(.headline)
-            Text("请输入 .p12 导出密码（可留空），随后选择保存路径。需要隧道处于连接状态以读取 CA 私钥。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            SecureField("导出密码（可选）", text: $p12Password)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Spacer()
-                Button("取消") { showP12Export = false }
-                Button("下一步…") { runExportP12() }
-                    .keyboardShortcut(.defaultAction)
+        Form {
+            Section {
+                SecureField("导出密码", text: $p12Password, prompt: Text("可留空"))
+                    .font(.system(size: 12))
+            } header: {
+                Text("导出 .p12 证书")
+            } footer: {
+                Text("请输入 .p12 导出密码（可留空），随后选择保存路径。需要隧道处于连接状态以读取 CA 私钥。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(18)
-        .frame(width: 360)
+        .formStyle(.grouped)
+        .sheetChrome(
+            confirmTitle: "下一步…",
+            onCancel: { showP12Export = false },
+            onConfirm: { runExportP12() }
+        )
+        .frame(width: 440, height: 210)
     }
 
     /// 请求 NE 生成（或覆盖重新生成）MITM 根证书。
@@ -1848,30 +1850,33 @@ private struct MITMScopePage: View {
             upstreamCAPath = MITMSettings.upstreamCAPath
         }
         .sheet(isPresented: $showHostEditor) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(editingHostID == nil ? "添加解密主机" : "编辑解密主机")
-                    .font(.headline)
-                Text("支持域名、* 通配符、- 前缀排除与 :端口 后缀；新增时可用逗号或换行一次添加多条。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("例如 *.example.com 或 -*.apple.com", text: $hostDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-                    .onSubmit { saveHostDraft() }
-                if let hostDraftError {
-                    Text(hostDraftError)
+            Form {
+                Section {
+                    TextField("主机规则", text: $hostDraft, prompt: Text("例如 *.example.com 或 -*.apple.com"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .onSubmit { saveHostDraft() }
+                } header: {
+                    Text(editingHostID == nil ? "添加解密主机" : "编辑解密主机")
+                } footer: {
+                    Text("支持域名、* 通配符、- 前缀排除与 :端口 后缀；新增时可用逗号或换行一次添加多条。")
                         .font(.system(size: 10))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.secondary)
                 }
-                HStack {
-                    Spacer()
-                    Button("取消") { showHostEditor = false }
-                    Button(editingHostID == nil ? "添加" : "保存") { saveHostDraft() }
-                        .keyboardShortcut(.defaultAction)
+                if let hostDraftError {
+                    Section {
+                        Text(hostDraftError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
                 }
             }
-            .padding(18)
-            .frame(width: 400)
+            .formStyle(.grouped)
+            .sheetChrome(
+                confirmTitle: editingHostID == nil ? "添加" : "保存",
+                onCancel: { showHostEditor = false },
+                onConfirm: { saveHostDraft() }
+            )
+            .frame(width: 460, height: 230)
         }
         .sheet(item: $keystoreEditorDraft) { draft in
             KeystoreEditorSheet(draft: draft) { saved in
@@ -2072,113 +2077,109 @@ private struct MITMServerCertsPage: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: "*", with: "wildcard")
                 .replacingOccurrences(of: ":", with: "-")
-            VStack(alignment: .leading, spacing: 10) {
-                Text("添加服务器证书")
-                    .font(.headline)
-                TextField("主机名（如 api.example.com 或 *.example.com）", text: $newCertHost)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-
-                HStack(spacing: 8) {
-                    Text("证书（PEM）").font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    MITMKeystorePickerMenu(
-                        title: "密钥库",
-                        currentValue: newCertPEM,
-                        preferredKind: .certificate,
-                        defaultName: hostSlug.isEmpty ? "server-cert" : "\(hostSlug)-cert",
-                        onSelectReference: { newCertPEM = $0 },
-                        onCreateNew: { draft in
-                            keystoreEditorTarget = .cert
-                            keystoreEditorDraft = draft
-                        },
-                        onClear: KeystoreReference.isReference(newCertPEM) ? { newCertPEM = "" } : nil
-                    )
-                    Button("从文件导入…") {
-                        if let text = pickPEMFile(title: "选择服务器证书（.crt / .pem）") {
-                            newCertPEM = text
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                if KeystoreReference.isReference(newCertPEM) {
-                    HStack(spacing: 8) {
-                        MITMKeystoreRefBadge(reference: newCertPEM)
-                        Spacer()
-                        Button("改用手动输入") {
-                            newCertPEM = ""
-                        }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                } else {
-                    TextEditor(text: $newCertPEM)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(minHeight: 80)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+            Form {
+                Section {
+                    TextField("主机名", text: $newCertHost, prompt: Text("如 api.example.com 或 *.example.com"))
+                        .font(.system(size: 12, design: .monospaced))
+                } header: {
+                    Text("添加服务器证书")
                 }
 
-                HStack(spacing: 8) {
-                    Text("私钥（PEM）").font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    MITMKeystorePickerMenu(
-                        title: "密钥库",
-                        currentValue: newKeyPEM,
-                        preferredKind: .privateKey,
-                        defaultName: hostSlug.isEmpty ? "server-key" : "\(hostSlug)-key",
-                        onSelectReference: { newKeyPEM = $0 },
-                        onCreateNew: { draft in
-                            keystoreEditorTarget = .key
-                            keystoreEditorDraft = draft
-                        },
-                        onClear: KeystoreReference.isReference(newKeyPEM) ? { newKeyPEM = "" } : nil
-                    )
-                    Button("从文件导入…") {
-                        if let text = pickPEMFile(title: "选择服务器私钥（.key / .pem）") {
-                            newKeyPEM = text
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                if KeystoreReference.isReference(newKeyPEM) {
+                Section {
                     HStack(spacing: 8) {
-                        MITMKeystoreRefBadge(reference: newKeyPEM)
-                        Spacer()
-                        Button("改用手动输入") {
-                            newKeyPEM = ""
+                        MITMKeystorePickerMenu(
+                            title: "密钥库",
+                            currentValue: newCertPEM,
+                            preferredKind: .certificate,
+                            defaultName: hostSlug.isEmpty ? "server-cert" : "\(hostSlug)-cert",
+                            onSelectReference: { newCertPEM = $0 },
+                            onCreateNew: { draft in
+                                keystoreEditorTarget = .cert
+                                keystoreEditorDraft = draft
+                            },
+                            onClear: KeystoreReference.isReference(newCertPEM) ? { newCertPEM = "" } : nil
+                        )
+                        Button("从文件导入…") {
+                            if let text = pickPEMFile(title: "选择服务器证书（.crt / .pem）") {
+                                newCertPEM = text
+                            }
                         }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11))
+                        .controlSize(.small)
+                        Spacer()
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                } else {
-                    TextEditor(text: $newKeyPEM)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(minHeight: 80)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                    if KeystoreReference.isReference(newCertPEM) {
+                        HStack(spacing: 8) {
+                            MITMKeystoreRefBadge(reference: newCertPEM)
+                            Spacer()
+                            Button("改用手动输入") { newCertPEM = "" }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11))
+                        }
+                    } else {
+                        TextEditor(text: $newCertPEM)
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(minHeight: 80)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                    }
+                } header: {
+                    Text("证书（PEM）")
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        MITMKeystorePickerMenu(
+                            title: "密钥库",
+                            currentValue: newKeyPEM,
+                            preferredKind: .privateKey,
+                            defaultName: hostSlug.isEmpty ? "server-key" : "\(hostSlug)-key",
+                            onSelectReference: { newKeyPEM = $0 },
+                            onCreateNew: { draft in
+                                keystoreEditorTarget = .key
+                                keystoreEditorDraft = draft
+                            },
+                            onClear: KeystoreReference.isReference(newKeyPEM) ? { newKeyPEM = "" } : nil
+                        )
+                        Button("从文件导入…") {
+                            if let text = pickPEMFile(title: "选择服务器私钥（.key / .pem）") {
+                                newKeyPEM = text
+                            }
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                    if KeystoreReference.isReference(newKeyPEM) {
+                        HStack(spacing: 8) {
+                            MITMKeystoreRefBadge(reference: newKeyPEM)
+                            Spacer()
+                            Button("改用手动输入") { newKeyPEM = "" }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11))
+                        }
+                    } else {
+                        TextEditor(text: $newKeyPEM)
+                            .font(.system(size: 10, design: .monospaced))
+                            .frame(minHeight: 80)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                    }
+                } header: {
+                    Text("私钥（PEM）")
                 }
 
                 if let newCertError {
-                    Text(newCertError)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.red)
-                }
-                HStack {
-                    Spacer()
-                    Button("取消") { showAddServerCert = false }
-                    Button("添加") { saveNewServerCert() }
-                        .keyboardShortcut(.defaultAction)
+                    Section {
+                        Text(newCertError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
                 }
             }
-            .padding(18)
-            .frame(width: 500)
+            .formStyle(.grouped)
+            .sheetChrome(
+                confirmTitle: "添加",
+                onCancel: { showAddServerCert = false },
+                onConfirm: { saveNewServerCert() }
+            )
+            .frame(width: 520, height: 480)
             .sheet(item: $keystoreEditorDraft) { draft in
                 KeystoreEditorSheet(draft: draft) { saved in
                     let ref = KeystoreReference.make(saved.name)
@@ -2233,7 +2234,7 @@ private struct MITMServerCertsPage: View {
 }
 
 /// 二级页：按分类管理 URL 重写 / Header 重写 / Body 重写 / Mock，增删改与开关实时生效。
-/// 交互式断点规则配置页：行内编辑匹配正则、阶段与超时，改动即时下发。
+/// 交互式断点规则配置页：复用标准 Form(.grouped) 样式，行内编辑匹配正则、阶段与超时，改动即时下发。
 private struct MITMBreakpointsPage: View {
     @ObservedObject var nav: Navigation
     var isSheet: Bool = false
@@ -2243,6 +2244,7 @@ private struct MITMBreakpointsPage: View {
     private func persist() {
         MITMSettings.setBreakpointEntries(entries)
         MergedTunnel.shared.refreshMITMConfig()
+        BreakpointStore.shared.syncEnabledRules()
     }
 
     private func stageBinding(_ entry: MITMSettings.BreakpointEntry) -> Binding<String> {
@@ -2264,84 +2266,84 @@ private struct MITMBreakpointsPage: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "octagon")
-                    .foregroundStyle(.orange)
-                Text("交互式断点")
-                    .font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Button("添加规则") {
-                    entries.append(MITMSettings.BreakpointEntry())
-                    persist()
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 11))
-            }
-            Text("命中的请求/响应在转发前挂起：请求页顶部「断点」面板可编辑方法、URL、头、正文或状态码，支持放行与中止。无规则时不挂起任何流量。响应正文超过 4 MiB 时仅可编辑状态码与响应头。")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Divider()
-            if entries.isEmpty {
-                Text("暂无断点规则。点击右上角「添加规则」新建。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach($entries) { $entry in
-                            HStack(spacing: 8) {
-                                Toggle("", isOn: $entry.enabled)
-                                    .labelsHidden()
-                                    .toggleStyle(.switch)
-                                    .controlSize(.small)
-                                    .onChange(of: entry.enabled) { _, _ in persist() }
-                                TextField("", text: $entry.match, prompt: Text("^https://example\\.com/"))
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .onSubmit { persist() }
-                                    .help("匹配完整 URL 的正则")
-                                Picker("", selection: stageBinding(entry)) {
-                                    Text("请求").tag("request")
-                                    Text("响应").tag("response")
-                                    Text("双向").tag("both")
-                                }
+        Form {
+            Section {
+                if entries.isEmpty {
+                    Text("暂无断点规则，点击右下角「添加」按钮新建。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach($entries) { $entry in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: $entry.enabled)
                                 .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 150)
-                                .help("挂起阶段")
-                                TextField("", text: Binding(
-                                    get: { String(entry.timeoutSeconds) },
-                                    set: { text in
-                                        entry.timeoutSeconds = Int(text) ?? 45
-                                    }), prompt: Text("45"))
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .frame(width: 52)
-                                    .onSubmit { persist() }
-                                    .help("等待秒数（超时自动放行）")
-                                Text("秒")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                Button {
-                                    entries.removeAll { $0.id == entry.id }
-                                    persist()
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
-                                .help("删除此规则")
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .onChange(of: entry.enabled) { _, _ in persist() }
+                            TextField("", text: $entry.match, prompt: Text("^https://example\\.com/"))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .onChange(of: entry.match) { _, _ in persist() }
+                                .onSubmit { persist() }
+                                .help("匹配完整 URL 的正则")
+                            Picker("", selection: stageBinding(entry)) {
+                                Text("请求").tag("request")
+                                Text("响应").tag("response")
+                                Text("双向").tag("both")
                             }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 146)
+                            .help("挂起阶段")
+                            TextField("", text: Binding(
+                                get: { String(entry.timeoutSeconds) },
+                                set: { text in
+                                    entry.timeoutSeconds = max(5, min(300, Int(text) ?? 45))
+                                    persist()
+                                }), prompt: Text("45"))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(width: 48)
+                                .onSubmit { persist() }
+                                .help("等待秒数（超时自动放行）")
+                            Text("秒")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            Button {
+                                entries.removeAll { $0.id == entry.id }
+                                persist()
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .help("删除此规则")
                         }
                     }
                 }
+            } header: {
+                Text("交互式断点")
+            } footer: {
+                HStack(alignment: .top, spacing: 12) {
+                    Text("命中的请求/响应在转发前挂起：启用规则后顶部工具栏会出现「断点」面板，可编辑方法、URL、头、正文或状态码并放行或中止。响应正文超过 4 MiB 时仅可编辑状态码与响应头。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("添加") {
+                        entries.append(MITMSettings.BreakpointEntry())
+                        persist()
+                    }
+                    .controlSize(.small)
+                }
             }
         }
-        .padding(16)
+        .formStyle(.grouped)
+        .onAppear {
+            entries = MITMSettings.breakpointEntries
+        }
+        .onDisappear {
+            persist()
+        }
     }
 }
 
@@ -2694,20 +2696,14 @@ private struct MITMRewriteEditorSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(initial.match.isEmpty ? "添加\(initial.category.title)" : "编辑\(initial.category.title)")
-                    .font(.headline)
-                Spacer()
+        Form {
+            Section {
                 Toggle("启用", isOn: $enabled)
                     .toggleStyle(.switch)
-                    .controlSize(.small)
+                    .font(.system(size: 12))
+            } header: {
+                Text(initial.match.isEmpty ? "添加\(initial.category.title)" : "编辑\(initial.category.title)")
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 16)
-            .padding(.bottom, 8)
-
-            Form {
                 if initial.category == .mock {
                     Section {
                         Picker("数据类型", selection: $mockDataType) {
@@ -2920,19 +2916,12 @@ private struct MITMRewriteEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-            HStack {
-                Spacer()
-                Button("取消") { onCancel() }
-                    .keyboardShortcut(.cancelAction)
-                Button("保存") { commit() }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-        }
-        .frame(width: 520, height: initial.category == .mock ? 590 : 440)
+            .sheetChrome(
+                confirmTitle: "保存",
+                onCancel: { onCancel() },
+                onConfirm: { commit() }
+            )
+            .frame(width: 520, height: initial.category == .mock ? 590 : 460)
     }
 
     private func pickLocalFile() {
@@ -3500,7 +3489,7 @@ struct KeystorePage: View {
 
         if let onDismiss {
             content
-                .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+                .sheetChrome(confirmTitle: "完成", onCancel: onDismiss, onConfirm: onDismiss)
         } else {
             content
                 .navigationTitle("密钥库")
