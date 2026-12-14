@@ -1508,6 +1508,10 @@ struct CapturePane: View {
                 if let name = Self.jsonString(from: text, key: "session"), !name.isEmpty {
                     capturing = true
                     activeSessionName = name
+                    // 同步持久化开关，保证概览页与菜单栏的「流量抓包」状态与抓包页一致
+                    if !MITMSettings.isCaptureEnabled {
+                        MITMSettings.setCaptureEnabled(true)
+                    }
                     reloadSessions(selecting: name)
                     notice = "正在抓包：\(name)"
                 } else {

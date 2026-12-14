@@ -824,7 +824,6 @@ struct MITMSettingsPage: View {
     @State private var mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
     @State private var mitmH2 = MITMSettings.isH2Enabled
     @State private var mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
-    @State private var mitmCapture = MITMSettings.isCaptureEnabled
     @State private var mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
     @State private var mitmHostEntries = MITMSettings.hostnameEntries
     @State private var mitmUpstreamCA = MITMSettings.upstreamCAPath
@@ -1012,7 +1011,7 @@ struct MITMSettingsPage: View {
     }
 
     private var optionsSection: some View {
-        tileSection(title: "选项", count: 6, key: "options") {
+        tileSection(title: "选项", count: 5, key: "options") {
             mitmToggleCard(
                 icon: "lock.shield",
                 title: "启用 HTTPS 解密",
@@ -1050,19 +1049,6 @@ struct MITMSettingsPage: View {
                     set: { newValue in
                         mitmAutoQUICBlock = newValue
                         MITMLiveStore.save(autoQUICBlock: newValue)
-                    }
-                )
-            )
-            mitmToggleCard(
-                icon: "square.stack.3d.down.right",
-                title: "落盘保存抓包",
-                subtitle: "保存请求与响应内容到本地",
-                helpText: "落盘保存解密后的 HTTP 请求与响应内容，便于回看与导出。",
-                isOn: Binding(
-                    get: { mitmCapture },
-                    set: { newValue in
-                        mitmCapture = newValue
-                        MITMLiveStore.save(capture: newValue)
                     }
                 )
             )
@@ -1339,7 +1325,6 @@ struct MITMSettingsPage: View {
         mitmServerCerts = MITMSettings.serverCertificates
         mitmHostEntries = MITMSettings.hostnameEntries
         mitmUpstreamCA = MITMSettings.upstreamCAPath
-        mitmCapture = MITMSettings.isCaptureEnabled
         mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
         rewriteEntries = MITMSettings.rewriteEntries
         breakpointEntries = MITMSettings.breakpointEntries
