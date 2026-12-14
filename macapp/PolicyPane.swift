@@ -803,6 +803,7 @@ struct PolicyPane: View {
                                         isGlobal: isSyntheticGlobal(group),
                                         groupsByKey: groupsByKey,
                                         globalProxy: vpn.globalProxy,
+                                        groupSelections: vpn.groupSelections,
                                         effectiveGlobalTarget: model.effectiveGlobalProxyTarget,
                                         customizingGroup: $customizingGroup,
                                         onOpen: { editing = group }
@@ -878,6 +879,7 @@ private struct PolicyGroupCardLeaf: View {
     let isGlobal: Bool
     let groupsByKey: [String: Profile.ProxyGroup]
     let globalProxy: String
+    let groupSelections: [String: String]
     let effectiveGlobalTarget: String?
     @Binding var customizingGroup: String?
     let onOpen: () -> Void
@@ -997,7 +999,7 @@ private struct PolicyGroupCardLeaf: View {
             return globalProxy.isEmpty ? "自动：\(label)" : label
         }
         let isForcedNonSelect = (group.type.lowercased() != "select")
-            && !(MergedTunnel.shared.selection(for: group.name) ?? "").isEmpty
+            && !(groupSelections[group.name] ?? "").isEmpty
         guard let picked = PolicyGroupResolver.effectiveMember(
             of: group, groupsByKey: groupsByKey,
             latencies: cache.latencies, smartStats: cache.smartStats) else {
@@ -1490,6 +1492,15 @@ struct PolicyGroupSheet: View {
                      onConfirm: { probe() })
         .onAppear {
             loadCached()
+        }
+        .onReceive(MergedVPN.shared.$groupSelections) { sels in
+            guard !isGlobalGroup else { return }
+            let latest = sels[group.name] ?? ""
+            if forced != latest { forced = latest }
+        }
+        .onReceive(MergedVPN.shared.$globalProxy) { gp in
+            guard isGlobalGroup else { return }
+            if forced != gp { forced = gp }
         }
         .onDisappear {
             pollTimer?.invalidate()

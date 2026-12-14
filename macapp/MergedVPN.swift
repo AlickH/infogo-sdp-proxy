@@ -55,6 +55,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var takeoverMode: TakeoverMode
     @Published private(set) var routingMode: RoutingMode
     @Published private(set) var globalProxy: String
+    @Published private(set) var groupSelections: [String: String]
 
     private var manager: NETunnelProviderManager?
     /// 所有 saveToPreferences 串行执行：两次并发保存会让后一次基于
@@ -128,6 +129,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
         routingMode = MergedTunnel.shared.routingMode
         globalProxy = MergedTunnel.shared.globalProxy
+        groupSelections = MergedTunnel.shared.selections
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -940,8 +942,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         MergedTunnel.shared.reloadRoutingFromDefaults()
         let mode = MergedTunnel.shared.routingMode
         let gp = MergedTunnel.shared.globalProxy
+        let sels = MergedTunnel.shared.selections
         if routingMode != mode { routingMode = mode }
         if globalProxy != gp { globalProxy = gp }
+        if groupSelections != sels { groupSelections = sels }
         let d = UserDefaults.standard
         let od = d.object(forKey: Self.onDemandKey) == nil ? false : d.bool(forKey: Self.onDemandKey)
         if onDemand != od { onDemand = od }

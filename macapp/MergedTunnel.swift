@@ -538,14 +538,17 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     func setSelection(group: String, member: String?) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        loadAllFromDefaultsLocked()
         if let member {
-            guard _selections[group] != member else { return }
+            guard _selections[group] != member else { lock.unlock(); return }
             _selections[group] = member
         } else {
-            guard _selections.removeValue(forKey: group) != nil else { return }
+            guard _selections.removeValue(forKey: group) != nil else { lock.unlock(); return }
         }
         persistLocked()
+        lock.unlock()
+        postRoutingChangedNotification()
     }
 
     var selections: [String: String] {
@@ -556,7 +559,7 @@ final class MergedTunnel: @unchecked Sendable {
     /// 改名时同步迁移选择记录：组名是键、成员名是值，两侧都要改。
     func renameSelectionReference(from oldName: String, to newName: String) {
         guard oldName != newName else { return }
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         var changed = false
         if let member = _selections.removeValue(forKey: oldName) {
             _selections[newName] = member == oldName ? newName : member
@@ -567,17 +570,21 @@ final class MergedTunnel: @unchecked Sendable {
             changed = true
         }
         if changed { persistLocked() }
+        lock.unlock()
+        if changed { postRoutingChangedNotification() }
     }
 
     /// 删除时清掉指向该名字的选择记录（自身的键与其他组选中的成员值）。
     func clearSelectionReferences(to name: String) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         var changed = _selections.removeValue(forKey: name) != nil
         for group in Array(_selections.keys) where _selections[group] == name {
             _selections.removeValue(forKey: group)
             changed = true
         }
         if changed { persistLocked() }
+        lock.unlock()
+        if changed { postRoutingChangedNotification() }
     }
 
     /// 跳过代理的地址/网段（相当于 Surge 的 skip-proxy）

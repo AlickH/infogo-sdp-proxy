@@ -197,14 +197,40 @@ private enum MenuLatencyPill {
         (label as NSString).draw(in: drawRect, withAttributes: attrs)
     }
 
+    private static var pillCache: [Int: NSImage] = [:]
+
     /// 供带子菜单的标准 NSMenuItem 使用：在 attributedTitle 里用 NSTextAttachment 渲染圆角矩形胶囊。
+    /// 预先光栅化为 2x 位图并按延迟缓存，避免 macOS 菜单展开态下懒绘制 NSImage 刷新丢帧/变空。
     static func pillImage(for ms: Int) -> NSImage {
+        let key = ms < 0 ? -1 : ms
+        if let cached = pillCache[key] { return cached }
         let size = pillSize(for: ms)
-        let img = NSImage(size: size, flipped: false) { rect in
-            drawPill(ms: ms, in: rect)
-            return true
+        let scale: CGFloat = 2
+        let img = NSImage(size: size)
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: max(1, Int(ceil(size.width * scale))),
+            pixelsHigh: max(1, Int(ceil(size.height * scale))),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) {
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                drawPill(ms: ms, in: NSRect(origin: .zero, size: size))
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            img.addRepresentation(rep)
         }
         img.isTemplate = false
+        if pillCache.count > 256 { pillCache.removeAll(keepingCapacity: true) }
+        pillCache[key] = img
         return img
     }
 }
@@ -219,6 +245,25 @@ private final class MenuStayOpenRowView: NSView {
     private var isHovered = false
     private let onClick: () -> Void
     private var tracking: NSTrackingArea?
+
+    /// 全局唯一当前悬停行：长子菜单滚动时 AppKit 经常漏发 mouseExited，
+    /// 由全局弱引用保证任意时刻最多只有一行高亮，绝不出现滚动多行蓝底残影。
+    @MainActor private static weak var activeHoveredRow: MenuStayOpenRowView?
+
+    @MainActor static func clearActiveHover() {
+        activeHoveredRow?.clearHover()
+        activeHoveredRow = nil
+    }
+
+    @MainActor private func clearHover() {
+        if Self.activeHoveredRow === self {
+            Self.activeHoveredRow = nil
+        }
+        if isHovered {
+            isHovered = false
+            needsDisplay = true
+        }
+    }
 
     static let rowHeight: CGFloat = 24
 
@@ -262,14 +307,32 @@ private final class MenuStayOpenRowView: NSView {
         isEnabled: Bool? = nil,
         latencyMs: Int?? = nil
     ) {
-        if let title { self.title = title }
-        if let isChecked { self.isChecked = isChecked }
-        if let isEnabled {
-            self.isEnabled = isEnabled
-            if !isEnabled { self.isHovered = false }
+        var changed = false
+        if let title, self.title != title {
+            self.title = title
+            changed = true
         }
-        if let latencyMs { self.latencyMs = latencyMs }
-        needsDisplay = true
+        if let isChecked, self.isChecked != isChecked {
+            self.isChecked = isChecked
+            changed = true
+        }
+        if let isEnabled, self.isEnabled != isEnabled {
+            self.isEnabled = isEnabled
+            if !isEnabled { clearHover() }
+            changed = true
+        }
+        if let latencyMs, self.latencyMs != latencyMs {
+            self.latencyMs = latencyMs
+            changed = true
+        }
+        if changed { needsDisplay = true }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            clearHover()
+        }
     }
 
     override func updateTrackingAreas() {
@@ -283,19 +346,32 @@ private final class MenuStayOpenRowView: NSView {
         )
         addTrackingArea(area)
         tracking = area
+        if isHovered {
+            if let win = window {
+                let pt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+                if !visibleRect.contains(pt) {
+                    clearHover()
+                }
+            } else {
+                clearHover()
+            }
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard isEnabled else { return }
-        isHovered = true
-        needsDisplay = true
+        if Self.activeHoveredRow !== self {
+            Self.activeHoveredRow?.clearHover()
+            Self.activeHoveredRow = self
+        }
+        if !isHovered {
+            isHovered = true
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
-        if isHovered {
-            isHovered = false
-            needsDisplay = true
-        }
+        clearHover()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -475,14 +551,24 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
     private var liveGlobalRows: [(row: MenuStayOpenRowView, target: String)] = []
     private var liveGlobalParentItem: NSMenuItem?
     private var lastDefaultGlobalTarget: String?
+    private var liveAppliedLatencyTags: [ObjectIdentifier: (title: String, ms: Int?)] = [:]
 
     private func applyLatencyTag(to item: NSMenuItem, baseTitle: String, ms: Int?) {
-        item.title = baseTitle
-        guard let ms else {
-            item.attributedTitle = nil
+        let key = ObjectIdentifier(item)
+        if let prev = liveAppliedLatencyTags[key], prev.title == baseTitle, prev.ms == ms {
             return
         }
+        liveAppliedLatencyTags[key] = (baseTitle, ms)
         let menuFont = NSFont.menuFont(ofSize: 0)
+        guard let ms else {
+            // 始终走 attributedTitle 路径，避免在展开态 NSMenu 上把 attributedTitle
+            // 在非空与 nil 之间切换导致 macOS 菜单项文字渲染丢失（整行空白）。
+            item.attributedTitle = NSAttributedString(
+                string: baseTitle,
+                attributes: [.font: menuFont]
+            )
+            return
+        }
         let attr = NSMutableAttributedString(
             string: baseTitle + "  ",
             attributes: [.font: menuFont]
@@ -693,6 +779,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
     }
 
     private func clearLiveMenuRefs() {
+        MenuStayOpenRowView.clearActiveHover()
         liveMemberRows.removeAll()
         liveGroupItems.removeAll()
         liveGroupMemberRows.removeAll()
@@ -702,6 +789,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         liveGroupsParentItem = nil
         liveGlobalRows.removeAll()
         liveGlobalParentItem = nil
+        liveAppliedLatencyTags.removeAll()
     }
 
     func menuDidClose(_ menu: NSMenu) {
