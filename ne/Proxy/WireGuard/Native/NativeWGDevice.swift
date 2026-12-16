@@ -1,3 +1,40 @@
+/// WireGuard 后台设备与握手计数（线程安全），供 `Diag` 周期采样。
+enum WGMetrics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var registered = false
+    nonisolated(unsafe) private static var activeDevices = 0
+    nonisolated(unsafe) private static var handshakeInitiations = 0
+
+    static func register() {
+        lock.lock()
+        let already = registered
+        registered = true
+        lock.unlock()
+        guard !already else { return }
+        Diag.registerLinkMetricsSource("wireguard") { WGMetrics.snapshot() }
+    }
+
+    static func deviceStarted() {
+        lock.lock(); activeDevices += 1; lock.unlock()
+    }
+
+    static func deviceStopped() {
+        lock.lock(); activeDevices = max(0, activeDevices - 1); lock.unlock()
+    }
+
+    static func handshakeInitiated() {
+        lock.lock(); handshakeInitiations += 1; lock.unlock()
+    }
+
+    static func snapshot() -> ProtocolLinkMetrics {
+        lock.lock(); defer { lock.unlock() }
+        return ProtocolLinkMetrics(activeConnections: activeDevices,
+                                   reconnectCount: handshakeInitiations,
+                                   inFlight: 0,
+                                   consecutiveFailures: 0)
+    }
+}
+
 import Foundation
 
 /// 原生多 Peer WireGuard 设备（替代 `tsbridge` 中的 `amneziawg-go` / `wireguard-go`）。
@@ -33,6 +70,7 @@ final class NativeWGDevice: @unchecked Sendable {
 
     private var outboundHandler: ((Data) -> Void)?
     private var timerSource: DispatchSourceTimer?
+    private let timerQueue = DispatchQueue(label: "com.alick.flame.wg.device", qos: .utility)
     private var running = false
 
     // 诊断计数
@@ -161,12 +199,14 @@ final class NativeWGDevice: @unchecked Sendable {
         let initialPeers = Array(peersByPubKey.values)
         lock.unlock()
 
+        WGMetrics.register()
+        WGMetrics.deviceStarted()
         try transport.start { [weak self] datagram, endpoint in
             self?.handleWireDatagram(datagram, from: endpoint)
         }
 
         // 启动 250ms 统一计时器
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in
             self?.tickTimers()
@@ -193,6 +233,7 @@ final class NativeWGDevice: @unchecked Sendable {
 
         timer?.cancel()
         transport.stop()
+        WGMetrics.deviceStopped()
     }
 
     // MARK: - 数据面：OS → 隧道（加密出站）
@@ -400,6 +441,7 @@ final class NativeWGDevice: @unchecked Sendable {
         }
         let initiation = result.datagram
         let ep = result.endpoint
+        WGMetrics.handshakeInitiated()
         if let obf {
             for preamble in obf.makeHandshakePreambles() {
                 transport.send(preamble, to: ep)

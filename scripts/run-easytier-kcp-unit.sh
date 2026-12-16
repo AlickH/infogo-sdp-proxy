@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 xcrun swiftc -O -swift-version 5 -parse-as-library \
-  Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
   Tools/ETKCPUnitTest.swift \
   -o build/easytier-kcp-unit
 ./build/easytier-kcp-unit

@@ -1830,7 +1830,7 @@ final class SSRCFB: @unchecked Sendable {
 }
 
 final class SSRStream: ProxyStream, @unchecked Sendable {
-    private let conn: NWConnection
+    private let conn: ManagedNWConnection
     private let queue: DispatchQueue
     private let work = DispatchQueue(label: "ssr.stream.work")
     private let config: SSRStreamConfig
@@ -1858,7 +1858,7 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, config: SSRStreamConfig, queue: DispatchQueue) {
+    init(conn: ManagedNWConnection, config: SSRStreamConfig, queue: DispatchQueue) {
         self.conn = conn
         self.config = config
         self.key = config.key
@@ -1882,7 +1882,9 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         work.async {
             self.writeIV = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
             guard let encryptor = SSRCFB(key: self.key, iv: self.writeIV, encrypt: true) else {
-                self.queue.async { completion(.failure(DialerError.transport("ssr 初始化加密失败"))) }
+                let error = DialerError.transport("ssr 初始化加密失败")
+                self.fail(error)
+                self.queue.async { completion(.failure(error)) }
                 return
             }
             self.encryptor = encryptor
@@ -1898,12 +1900,11 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
                                                   headLength: self.config.target.count)
             // completion 返回前没有别人保留 stream，所以闭包里强持有 self。
             self.sendThroughLayers(self.config.target) { error in
-                self.queue.async {
-                    if let error {
-                        completion(.failure(error))
-                    } else {
-                        completion(.success(self))
-                    }
+                if let error {
+                    self.work.async { self.fail(error) }
+                    self.queue.async { completion(.failure(error)) }
+                } else {
+                    self.queue.async { completion(.success(self)) }
                 }
             }
         }
@@ -1969,7 +1970,7 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
             self.sendClosed = true
             let pending = self.pendingReceive
             self.pendingReceive = nil
-            self.conn.cancel()
+            self.conn.close()
             if let pending {
                 self.queue.async { pending(nil, false, DialerError.transport("ssr 连接已取消")) }
             }
@@ -2123,6 +2124,7 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         let pending = pendingReceive
         pendingReceive = nil
         let onFail = onFailure
+        conn.close()
         queue.async {
             pending?(nil, false, error)
             onFail?(error)
@@ -2284,7 +2286,7 @@ struct SSRUDPCodec {
 final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private static let maxQueuedReplies = 1024
 
-    private let connection: NWConnection
+    private let connection: ManagedNWConnection
     private let key: Data
     private let codec: SSRUDPCodec
 
@@ -2301,10 +2303,20 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.codec = codec
         let params = NWParameters.udp
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: server)
-        self.connection = NWConnection(
+        self.connection = ManagedNWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
             using: params)
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed(let e):
+                self?.fail(DialerError.transport("ssr UDP 连接失败：\(e)"))
+            case .cancelled:
+                self?.fail(DialerError.transport("ssr UDP 连接已取消"))
+            default:
+                break
+            }
+        }
         connection.start(queue: queue)
         readNext()
     }
@@ -2369,7 +2381,7 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
         }
         closed = true
         lock.unlock()
-        connection.cancel()
+        connection.close()
         semaphore.signal()
     }
 
@@ -2443,7 +2455,7 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
         failure = error
         closed = true
         lock.unlock()
-        connection.cancel()
+        connection.close()
         semaphore.signal()
     }
 }

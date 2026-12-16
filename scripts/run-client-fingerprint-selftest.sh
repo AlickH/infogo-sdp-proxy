@@ -37,7 +37,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/client-fingerprint"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -79,8 +78,7 @@ wait_for_log() { # file pattern label
 
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 command -v "$GO" >/dev/null 2>&1 || fail "缺少 go"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
@@ -107,14 +105,6 @@ PYREF
 
 # ── 2) 生产代码探针 ─────────────────────────────────────────────────
 info "编译客户端指纹探针（生产 TrojanDialer/VLESSDialer + RealityTLS.mm 自建 TLS）"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o" \
-    || fail "RealityTLS.mm 编译失败"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o" \
-    || fail "QUICTLSBridge.mm 编译失败"
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -144,7 +134,7 @@ CF_SOURCES=(
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift
     ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift ne/Proxy/VMess/VMessCrypto.swift
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift
     ne/Proxy/KCPTun/*.swift
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift
@@ -162,17 +152,15 @@ CF_SOURCES=(
     "$D/RealityTLS.o" "$D/QUICTLSBridge.o"
 )
 swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
+    "${SELFTEST_INCLUDES[@]}"   \
     "${CF_SOURCES[@]}" Tools/ClientFingerprintSelfTest.swift \
-    -framework SDPTransport -framework Foundation -framework Network -framework Security -lc++ \
-    -o "$D/probe" || fail "客户端指纹探针编译失败"
+     -framework Foundation -framework Network -framework Security  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe" || fail "客户端指纹探针编译失败"
 swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
+    "${SELFTEST_INCLUDES[@]}"   \
     "${CF_SOURCES[@]}" Tools/VLESSClientFingerprintSelfTest.swift \
-    -framework SDPTransport -framework Foundation -framework Network -framework Security -lc++ \
-    -o "$D/probe-vless" || fail "VLESS 客户端指纹探针编译失败"
+     -framework Foundation -framework Network -framework Security  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe-vless" || fail "VLESS 客户端指纹探针编译失败"
 PROBE="$D/probe"
 VPROBE="$D/probe-vless"
 

@@ -666,15 +666,40 @@ private final class RealmOnceResult: @unchecked Sendable {
         self.handler = handler
     }
 
-    func fire(_ result: Result<RealmHTTPResponse, Error>) {
+    @discardableResult
+    func fire(_ result: Result<RealmHTTPResponse, Error>) -> Bool {
         lock.lock()
         if fired {
             lock.unlock()
-            return
+            return false
         }
         fired = true
         lock.unlock()
         handler(result)
+        return true
+    }
+
+    var isFired: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return fired
+    }
+}
+
+/// 保存一次 realm 请求对应的连接，确保超时与迟到回调都能把它关掉。
+private final class RealmConnectionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var connection: ManagedNWConnection?
+
+    func set(_ connection: ManagedNWConnection) {
+        lock.lock(); self.connection = connection; lock.unlock()
+    }
+
+    func close() {
+        lock.lock()
+        let active = connection
+        connection = nil
+        lock.unlock()
+        active?.close()
     }
 }
 
@@ -801,6 +826,7 @@ final class RealmControlClient: @unchecked Sendable {
                       timeout: Double,
                       completion: @escaping @Sendable (Result<RealmHTTPResponse, Error>) -> Void) {
         let once = RealmOnceResult(completion)
+        let connectionBox = RealmConnectionBox()
         Hysteria2RealmLog.log("HTTP \(method) \(host):\(port)\(path) tls=\(tls != nil)")
         ProxyTransport.connect(server: host, port: port, tls: tls, queue: queue) {
             result in
@@ -809,17 +835,22 @@ final class RealmControlClient: @unchecked Sendable {
                 once.fire(.failure(DialerError.transport(
                     "realm 控制通道连接 \(self.host):\(self.port) 失败：\(error.localizedDescription)")))
             case .success(let connection):
+                connectionBox.set(connection)
+                if once.isFired {
+                    connectionBox.close()
+                    return
+                }
                 let request = self.makeRequest(method: method, path: path,
                                                bearer: bearer, body: body)
                 ProxyTransport.send(connection, request) { error in
                     if let error {
-                        connection.cancel()
+                        connectionBox.close()
                         once.fire(.failure(DialerError.transport(
                             "realm 控制请求发送失败：\(error.localizedDescription)")))
                         return
                     }
                     self.readResponse(connection: connection) { result in
-                        connection.cancel()
+                        connectionBox.close()
                         if case .success(let response) = result {
                             Hysteria2RealmLog.log("HTTP 响应 status=\(response.status) body=\(response.body.count)B")
                         }
@@ -829,7 +860,9 @@ final class RealmControlClient: @unchecked Sendable {
             }
         }
         queue.asyncAfter(deadline: .now() + timeout) {
-            once.fire(.failure(DialerError.transport("realm 控制请求超时（\(Int(timeout))s）")))
+            if once.fire(.failure(DialerError.transport("realm 控制请求超时（\(Int(timeout))s）"))) {
+                connectionBox.close()
+            }
         }
     }
 
@@ -848,18 +881,18 @@ final class RealmControlClient: @unchecked Sendable {
         return request
     }
 
-    private func readResponse(connection: NWConnection,
-                              completion: @escaping (Result<RealmHTTPResponse, Error>) -> Void) {
+    private func readResponse(connection: ManagedNWConnection,
+                              completion: @escaping @Sendable (Result<RealmHTTPResponse, Error>) -> Void) {
         let accumulator = RealmResponseAccumulator()
         let limit = 1 << 20
-        func step() {
+        @Sendable func step() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
                 [weak self] data, _, isDone, error in
                 guard let self else { return }
                 if let data, !data.isEmpty {
                     accumulator.buffer.append(data)
                     if accumulator.buffer.count > limit {
-                        connection.cancel()
+                        connection.close()
                         completion(.failure(DialerError.transport("realm 控制响应过大")))
                         return
                     }

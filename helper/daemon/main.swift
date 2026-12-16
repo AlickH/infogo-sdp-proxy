@@ -177,6 +177,12 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             self.dhcp.setPaused(wdState.shouldDegrade)
             self.socksProxy.setDegraded(wdState.shouldDegrade)
             self.webProxy.setDegraded(wdState.shouldDegrade)
+            if wdState.neHealthy && !wdState.systemSleeping {
+                // NE 重启会新建 utun* 接口，延迟 400ms 刷新 pktap 句柄以确保新接口被内核 tap 覆盖
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+                    self?.attribution.restartPktapMonitor(reason: "ne_healthy")
+                }
+            }
         }
         watchdog.start()
 
@@ -184,8 +190,8 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             mappingJSON: { [weak self] in
                 self?.attribution.mappingJSON() ?? Data("{}".utf8)
             },
-            mappingJSONForPort: { [weak self] port in
-                self?.attribution.portJSON(port: port) ?? Data("{}".utf8)
+            mappingJSONForPort: { [weak self] port, proto in
+                self?.attribution.portJSON(port: port, proto: PortAttributionProto(queryValue: proto)) ?? Data("{}".utf8)
             },
             statusJSON: { [weak self] in
                 self?.buildStatusJSON() ?? Data("{}".utf8)
@@ -269,10 +275,14 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     private func buildStatusJSON() -> Data {
+        var features = ["attribution", "gateway", "dhcp", "socks-proxy", "web-proxy"]
+        if attribution.isPktapActive {
+            features.append("pktap")
+        }
         let payload = HelperStatusPayload(
             version: FlameHelperConstants.helperBuildVersion,
             pid: getpid(),
-            features: ["attribution", "gateway", "dhcp", "socks-proxy", "web-proxy"],
+            features: features,
             gatewayRunning: gateway.isGatewayActive,
             dhcpRunning: dhcp.running,
             binaryHash: selfBinaryHash

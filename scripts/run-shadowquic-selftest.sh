@@ -36,16 +36,7 @@ LOG="$D/server.log"
 
 echo "==> 编译 ShadowQuic 服务端与 Swift 客户端"
 (cd Tools/ShadowQUICServer && go build -o "$D/server" .)
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-cat > "$D/bridge.h" <<'H'
-#import "QUICTLSBridge.h"
-H
 swiftc -O -swift-version 5 -parse-as-library \
-    -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
@@ -65,11 +56,9 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     ne/Proxy/ShadowQUIC/ShadowQUICClient.swift ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift \
     ne/Proxy/ShadowQUIC/ShadowQUICUDPTransport.swift \
-    Tools/ShadowQUICClientTest.swift "$D/QUICTLSBridge.o" \
-    -F "$FWDIR" -framework SDPTransport -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" \
+    Tools/ShadowQUICClientTest.swift  \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
-    -o "$D/probe"
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$D/probe"
 
 "$D/server" -addr "127.0.0.1:$QUIC_PORT" -echo "127.0.0.1:$ECHO_PORT" \
     -user alice -pass s3cret > "$LOG" 2>&1 &

@@ -1,11 +1,11 @@
+import CryptoKit
 import Foundation
+import Security
 
 /// TLS 1.3 的哈希，对应 QUIC 的 HKDF-Expand-Label。
 enum QUICHashFunction: Int {
     case sha256 = 0
     case sha384 = 1
-
-    var bridge: QUICHash { QUICHash(rawValue: rawValue)! }
 
     var length: Int { self == .sha256 ? 32 : 48 }
 }
@@ -44,10 +44,31 @@ enum QUICCipherSuite: Int {
 enum QUICHKDF {
     static func extract(salt: [UInt8], ikm: [UInt8],
                         hash: QUICHashFunction) -> [UInt8] {
-        guard let result = QUICHKDFExtract(hash.bridge, Data(salt), Data(ikm)) else {
-            fatalError("BoringSSL HKDF-Extract 失败")
+        let effectiveSalt = salt.isEmpty ? [UInt8](repeating: 0, count: hash.length) : salt
+        let key = SymmetricKey(data: effectiveSalt)
+        switch hash {
+        case .sha256:
+            return Array(HMAC<SHA256>.authenticationCode(for: ikm, using: key))
+        case .sha384:
+            return Array(HMAC<SHA384>.authenticationCode(for: ikm, using: key))
         }
-        return [UInt8](result)
+    }
+
+    static func expand(prk: Data, info: Data, length: Int,
+                       hash: QUICHashFunction) -> Data? {
+        guard length >= 0 else { return nil }
+        if length == 0 { return Data() }
+        let prkKey = SymmetricKey(data: prk)
+        switch hash {
+        case .sha256:
+            let derived = HKDF<SHA256>.expand(
+                pseudoRandomKey: prkKey, info: info, outputByteCount: length)
+            return derived.withUnsafeBytes { Data($0) }
+        case .sha384:
+            let derived = HKDF<SHA384>.expand(
+                pseudoRandomKey: prkKey, info: info, outputByteCount: length)
+            return derived.withUnsafeBytes { Data($0) }
+        }
     }
 
     /// RFC 8446 §7.1 的 HKDF-Expand-Label。
@@ -61,11 +82,100 @@ enum QUICHKDF {
         info.append(contentsOf: fullLabel.utf8)
         info.append(UInt8(context.count))
         info.append(contentsOf: context)
-        guard let result = QUICHKDFExpand(hash.bridge, Data(secret), Data(info), UInt(length)) else {
-            fatalError("BoringSSL HKDF-Expand 失败")
+        guard let result = expand(prk: Data(secret), info: Data(info),
+                                  length: length, hash: hash) else {
+            fatalError("HKDF-Expand 失败")
         }
         return [UInt8](result)
     }
+}
+
+/// 密码学随机数（纯 Swift / Security.framework）。
+func quicRandomBytes(_ length: Int) -> Data {
+    guard length > 0 else { return Data() }
+    var data = Data(count: length)
+    let status = data.withUnsafeMutableBytes { buf in
+        guard let base = buf.baseAddress else { return errSecParam }
+        return SecRandomCopyBytes(kSecRandomDefault, length, base)
+    }
+    return status == errSecSuccess ? data : Data()
+}
+
+/// AES-256-GCM 加密，支持任意非空 nonce（CryptoKit 按 NIST SP 800-38D 处理非 12 字节 IV）。
+func quicGCMSeal(key: Data, nonce: Data, plaintext: Data) -> Data? {
+    guard key.count == 32, !nonce.isEmpty,
+          let gcmNonce = try? AES.GCM.Nonce(data: nonce),
+          let box = try? AES.GCM.seal(plaintext, using: SymmetricKey(data: key),
+                                      nonce: gcmNonce) else {
+        return nil
+    }
+    return box.ciphertext + box.tag
+}
+
+/// AES-256-GCM 解密，支持任意非空 nonce。
+func quicGCMOpen(key: Data, nonce: Data, ciphertext: Data) -> Data? {
+    guard key.count == 32, !nonce.isEmpty, ciphertext.count >= 16,
+          let gcmNonce = try? AES.GCM.Nonce(data: nonce) else {
+        return nil
+    }
+    let bodyCount = ciphertext.count - 16
+    let ct = ciphertext.prefix(bodyCount)
+    let tag = ciphertext.suffix(16)
+    guard let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ct, tag: tag) else {
+        return nil
+    }
+    return try? AES.GCM.open(box, using: SymmetricKey(data: key))
+}
+
+/// X25519：从 32 字节私钥派生公钥（CryptoKit）。
+func quicX25519PublicFromPrivate(_ privateKey: Data) -> Data? {
+    guard privateKey.count == 32,
+          let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: privateKey) else {
+        return nil
+    }
+    return key.publicKey.rawRepresentation
+}
+
+/// X25519：计算共享密钥，拒绝全零低阶点（CryptoKit）。
+func quicX25519SharedSecret(privateKey: Data, peerPublicKey: Data) -> Data? {
+    guard privateKey.count == 32, peerPublicKey.count == 32,
+          let priv = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: privateKey),
+          let pub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey),
+          let shared = try? priv.sharedSecretFromKeyAgreement(with: pub) else {
+        return nil
+    }
+    let raw = shared.withUnsafeBytes { Data($0) }
+    var agg: UInt8 = 0
+    for b in raw { agg |= b }
+    return agg == 0 ? nil : raw
+}
+
+/// 使用系统 SecTrust 校验证书链（纯 Swift / Security.framework）。
+func quicVerifyCertificateChain(_ derChain: [Data], hostname: String?) -> String? {
+    guard !derChain.isEmpty else { return "证书链为空" }
+    var certs: [SecCertificate] = []
+    certs.reserveCapacity(derChain.count)
+    for der in derChain {
+        guard let cert = SecCertificateCreateWithData(nil, der as CFData) else {
+            return "证书链包含无法解析的证书"
+        }
+        certs.append(cert)
+    }
+    let hostCF: CFString? = (hostname?.isEmpty == false) ? (hostname! as CFString) : nil
+    let policy = SecPolicyCreateSSL(true, hostCF)
+    var trust: SecTrust?
+    let status = SecTrustCreateWithCertificates(certs as CFArray, policy, &trust)
+    guard status == errSecSuccess, let trust else {
+        return "SecTrustCreateWithCertificates 失败"
+    }
+    var trustError: CFError?
+    if SecTrustEvaluateWithError(trust, &trustError) {
+        return nil
+    }
+    if let desc = trustError.map({ CFErrorCopyDescription($0) as String }) {
+        return "证书链校验失败：\(desc)"
+    }
+    return "证书链校验失败"
 }
 
 /// SeaHash 4.1.0 的流式实现，与 Rust `seahash::SeaHasher` 逐字节一致。
@@ -526,11 +636,13 @@ enum QUICInitialKeys {
 
     /// Retry 包的完整性标签：AES-128-GCM 加密空明文，AAD 是伪包。
     static func retryIntegrityTag(pseudoPacket: [UInt8]) -> [UInt8]? {
-        guard let result = QUICAeadSeal(QUICCipher(rawValue: 0)!, Data(retryKey), Data(retryNonce),
-                                        Data(pseudoPacket), Data()) else {
+        guard let nonce = try? AES.GCM.Nonce(data: retryNonce),
+              let box = try? AES.GCM.seal(
+                Data(), using: SymmetricKey(data: retryKey),
+                nonce: nonce, authenticating: pseudoPacket) else {
             return nil
         }
-        return [UInt8](result)
+        return [UInt8](box.tag)
     }
 }
 

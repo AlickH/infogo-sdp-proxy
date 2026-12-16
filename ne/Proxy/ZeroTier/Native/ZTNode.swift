@@ -9,6 +9,44 @@ import Foundation
 /// - `NETWORK_CONFIG_REQUEST` / `NETWORK_CONFIG` 分片重组、本地磁盘缓存预热与配置应用
 /// - Per-peer VL1 `packetID` 防重放窗口与新节点 2 MiB PoW 身份校验
 /// - `FRAME` / `EXT_FRAME` / `MULTICAST_FRAME` 虚拟以太网帧收发
+/// ZeroTier 节点与链路重探计数（线程安全），供 `Diag` 周期采样。
+enum ZTMetrics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var registered = false
+    nonisolated(unsafe) private static var activeNodes = 0
+    nonisolated(unsafe) private static var pathProbes = 0
+
+    static func register() {
+        lock.lock()
+        let already = registered
+        registered = true
+        lock.unlock()
+        guard !already else { return }
+        Diag.registerLinkMetricsSource("zerotier") { ZTMetrics.snapshot() }
+    }
+
+    static func nodeStarted() {
+        lock.lock(); activeNodes += 1; lock.unlock()
+    }
+
+    static func nodeStopped() {
+        lock.lock(); activeNodes = max(0, activeNodes - 1); lock.unlock()
+    }
+
+    static func recordPathProbes(_ count: Int) {
+        guard count > 0 else { return }
+        lock.lock(); pathProbes += count; lock.unlock()
+    }
+
+    static func snapshot() -> ProtocolLinkMetrics {
+        lock.lock(); defer { lock.unlock() }
+        return ProtocolLinkMetrics(activeConnections: activeNodes,
+                                   reconnectCount: pathProbes,
+                                   inFlight: 0,
+                                   consecutiveFailures: 0)
+    }
+}
+
 final class ZTNode: @unchecked Sendable {
     struct PeerState {
         var identity: ZTIdentity
@@ -102,6 +140,7 @@ final class ZTNode: @unchecked Sendable {
     private var onIPPacket: ((Data) -> Void)?
     private var onConfigUpdated: ((ZTNetworkConfig) -> Void)?
     private var timer: DispatchSourceTimer?
+    private let timerQueue = DispatchQueue(label: "com.alick.flame.zerotier.node", qos: .utility)
     private var startedAt = Date()
     private var running = false
     private var lastConfigRequest: Date = .distantPast
@@ -172,6 +211,8 @@ final class ZTNode: @unchecked Sendable {
             self.config = cachedCfg
         }
         lock.unlock()
+        ZTMetrics.register()
+        ZTMetrics.nodeStarted()
 
         if let cachedCfg {
             noteConfigApplied(cachedCfg)
@@ -189,7 +230,7 @@ final class ZTNode: @unchecked Sendable {
         sendHelloToOrbitSeeds()
         requestNetworkConfigIfNeeded(force: true)
 
-        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let t = DispatchSource.makeTimerSource(queue: timerQueue)
         t.schedule(deadline: .now() + 5, repeating: 15)
         t.setEventHandler { [weak self] in
             self?.tick()
@@ -200,6 +241,7 @@ final class ZTNode: @unchecked Sendable {
 
     func stop() {
         lock.lock()
+        let wasRunning = running
         running = false
         let t = timer; timer = nil
         pendingHellos.removeAll()
@@ -209,6 +251,7 @@ final class ZTNode: @unchecked Sendable {
         lock.unlock()
         t?.cancel()
         udp.stop()
+        if wasRunning { ZTMetrics.nodeStopped() }
     }
 
     /// 注入本机发往 ZeroTier 网络的裸 IP 包（L3 -> L2 封装发送）。
@@ -334,6 +377,7 @@ final class ZTNode: @unchecked Sendable {
         pendingHellos = pendingHellos.filter { now.timeIntervalSince($0.value.sentAt) < 15 }
         lock.unlock()
         guard alive else { return }
+        if !staleProbes.isEmpty { ZTMetrics.recordPathProbes(staleProbes.count) }
         sendHelloToRoots()
         sendHelloToOrbitSeeds()
         requestNetworkConfigIfNeeded(force: false)

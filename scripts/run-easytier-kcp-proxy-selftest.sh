@@ -7,11 +7,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/et-kcpproxy
 xcrun swiftc -O -swift-version 5 -parse-as-library -strict-concurrency=minimal \
-  Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
-  Vendor/SpotierCore/EasyTierWire/ETKCPEndpoint.swift \
-  Vendor/SpotierCore/EasyTierWire/ETKCPProxy.swift \
-  Vendor/SpotierCore/EasyTierWire/ETWireProtocol.swift \
-  Vendor/SpotierCore/Transport/TransportEndpoint.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETKCPEndpoint.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETKCPProxy.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETWireProtocol.swift \
+  ne/Proxy/EasyTier/Transport/TransportEndpoint.swift \
   Tools/KCPProxyTestSupport.swift \
   Tools/ETKCPProxySelfTest.swift \
   -o build/et-kcpproxy/kcp-proxy-selftest

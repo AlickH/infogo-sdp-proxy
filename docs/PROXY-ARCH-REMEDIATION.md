@@ -109,7 +109,7 @@ var pendingUDP: [String: PendingUDPFlow] = [:]   // 受 udpLock 保护，key 与
    - 让所有 dialer 丢弃复用连接：**首选**在 `ProxyDialer` 协议上增加一个带默认空实现的可选方法 `func resetPooledConnections()`（协议要求 + 扩展默认实现，注意 Dialer.swift 注释里提到的 existential 派发坑：**必须声明为协议要求**，否则不会派发到具体实现）。`DialerRegistry` 增加 `resetAllPooledConnections()` 遍历调用。
    - 需要实现 `resetPooledConnections()` 的 dialer（逐个 grep `client`、`pool`、`mux`、`session` 成员确认）：Hysteria2（`client?.cancel(); client = nil`）、Hysteria1、TUIC、ShadowQUIC、MASQUE（流式部分）、AnyTLS（会话池）、带 SingMux / VLESSMux / gRPC / H2 复用的 dialer、Mieru、Sudoku 多路复用。
    - 调 `TransportLayer.closeAllGRPCPools()`。
-2. 已建立的 TCP 中继：**默认关闭**走代理的活跃中继，与 Surge 默认行为一致（旧 socket 绑定旧接口，留着只会卡死）。实现方式：在 `NativeRelay` / `ProxyStreamRelay` 所在处维护一个弱引用活跃集合（`NSHashTable<AnyObject>.weakObjects()`，加锁），复位时逐个 `cancel()`。若现有中继对象没有可调用的取消入口，则加一个最小的 `cancel()`。
+2. 已建立的 TCP 中继：**默认关闭全部活跃中继（代理与直连）**，与 Surge 默认行为一致（旧 socket 绑定旧接口，留着只会卡死）。实现方式：`NativeRelay` / `ProxyStreamRelay` 维护活跃集合（加锁），网络切换 / 唤醒复位时调用 `cancelAllRelays()` 逐个 `cancel()`；`cancelAllProxyRelays()` 仅作为只关闭代理中继的兼容接口保留。复位日志中的 `tcp` 计数现含直连中继。
 3. DNS：`DnsProxy.resetUpstreamHealth()` 已存在；另外关闭 DoT 通道（`DnsDoTConnection.swift` 的 `DoTChannel`）和 W4 新增的 DoH 连接，并清空 DNS 响应缓存中**直连解析**结果（不同网络的 CDN 结果不同）。
 4. MITM：`H2UpstreamPool.closeAll()`。
 5. 调用点：

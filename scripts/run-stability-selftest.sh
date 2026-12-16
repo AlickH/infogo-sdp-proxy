@@ -45,7 +45,6 @@ source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/stability"
 RUN="$D/run"
-FW="$SELFTEST_TRANSPORT_FW/SDPTransport.framework"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 PY="${PYTHON:-python3}"
 mkdir -p "$D/obj" "$RUN"
@@ -109,8 +108,7 @@ run_scenario() {
 
 # ── 依赖检查 ─────────────────────────────────────────────────────────
 info "依赖检查"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v lsof >/dev/null 2>&1 || fail "缺少 lsof"
 "$PY" -c "import socket" >/dev/null 2>&1 || fail "缺少 python3"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
@@ -186,19 +184,10 @@ note "echo/halfclose/greet 已就绪"
 
 # ── 编译探针（生产 Dialer 的最小源清单，不含 DialerRegistry）──────────
 info "编译生产代码探针"
-retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/obj/RealityTLS.o" \
-    || fail "RealityTLS.mm 编译失败"
-retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/obj/QUICTLSBridge.o" \
-    || fail "QUICTLSBridge.mm 编译失败"
 
 VLESS_PROBE="$D/vless-stability"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}"  \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
@@ -210,10 +199,9 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-war
     ne/Merged/Net/UDPFlow.swift \
     Tools/StabilitySelfTest/ProbeStub.swift \
     Tools/StabilitySelfTest/StabilitySelfTest.swift \
-    "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$(dirname "$FW")" -framework SDPTransport \
-    -framework Foundation -framework Network -framework Security -lc++ \
-    -o "$VLESS_PROBE" || fail "VLESS 探针编译失败"
+    -F "$(dirname "$FW")"  \
+    -framework Foundation -framework Network -framework Security  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$VLESS_PROBE" || fail "VLESS 探针编译失败"
 note "VLESS 探针：$VLESS_PROBE"
 
 SS_PROBE="$D/ss-stability"
@@ -228,11 +216,11 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-war
     ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift \
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
     Tools/StabilitySelfTest/ProbeStub.swift \
     Tools/StabilitySelfTest/StabilitySelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
-    -o "$SS_PROBE" || fail "SS 探针编译失败"
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$SS_PROBE" || fail "SS 探针编译失败"
 note "SS 探针：$SS_PROBE"
 
 VLESS_ARGS=(--label vless --port "$VLESS_PORT" --uuid "$UUID")

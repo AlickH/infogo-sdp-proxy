@@ -807,15 +807,19 @@ struct GatewayPane: View {
         let customAlias = aliases[ip]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let helperDev = HelperGatewayStore.shared.deviceByIP[ip]
         let discovered = LANProxyDeviceDiscovery.shared.infoByIP[ip]
+        let vmMatch = VirtualBridgeDetector.match(ip: ip)
 
         let name: String = {
             if let customAlias, !customAlias.isEmpty { return customAlias }
-            return preferAutoDeviceName(
+            let autoName = preferAutoDeviceName(
                 helperDev: helperDev,
                 helperStore: HelperGatewayStore.shared,
                 discovered: discovered,
                 fallbackIP: ip
             )
+            if autoName != ip { return autoName }
+            if let vmMatch { return vmMatch.displayName }
+            return ip
         }()
 
         let symbol: String = {
@@ -844,6 +848,7 @@ struct GatewayPane: View {
             if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
             if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
             if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
+            if let vmMatch { return vmMatch.symbol }
             return "desktopcomputer"
         }()
 

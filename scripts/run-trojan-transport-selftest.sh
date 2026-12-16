@@ -49,13 +49,6 @@ python3 "$WORK/echo.py" > "$WORK/echo.log" 2>&1 & ECHO_PID=$!
 for _ in $(seq 1 50); do grep -q ready "$WORK/echo.log" 2>/dev/null && break; sleep 0.05; done
 
 echo "==> 编译 Trojan 传输探针"
-FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -76,8 +69,7 @@ extension ProxyDialer {
 }
 EOF
 swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy/Reality -I ne/Proxy/SwiftQUIC -F "$FW" \
+    -I ne/Proxy/Reality -I ne/Proxy/SwiftQUIC  \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
@@ -85,7 +77,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
@@ -98,10 +90,9 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
     ne/Proxy/Core/Restls.swift \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
-    "$D/RealityTLS.o" "$D/QUICTLSBridge.o" \
     Tools/TrojanTransportSelfTest.swift \
-    -framework SDPTransport -framework Foundation -framework Network -framework Security -lc++ \
-    -o "$D/probe"
+     -framework Foundation -framework Network -framework Security  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe"
 
 run_case() {
     local network="$1" port="$2" transport="$3" alpn="$4"

@@ -218,9 +218,9 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         case .failed:
             throw QUICJLSError.protocolViolation("JLS 握手已经失败")
         }
-        privateKey = Data(QUICRandomBytes(32))
+        privateKey = quicRandomBytes(32)
         guard privateKey.count == 32,
-              let publicKey = QUICX25519PublicFromPrivate(privateKey) else {
+              let publicKey = quicX25519PublicFromPrivate(privateKey) else {
             throw QUICJLSError.crypto("X25519 密钥生成失败")
         }
         self.publicKey = publicKey
@@ -281,11 +281,11 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             transcriptHash: transcriptAfterServerFinished, hash: suiteHash))
         // RFC 8446 §7.5：RFC 5705 exporter 的 label 不再加 "tls13 " 前缀。
         let contextHash = hashData(context, suiteHash)
-        guard let derived = QUICHKDFExpand(
-            suiteHash.bridge, exporterSecret, Self.exporterInfo(label: label,
-                                                       context: contextHash,
-                                                       length: length),
-            UInt(length)) else { return nil }
+        guard let derived = QUICHKDF.expand(
+            prk: exporterSecret, info: Self.exporterInfo(label: label,
+                                                         context: contextHash,
+                                                         length: length),
+            length: length, hash: suiteHash) else { return nil }
         return derived
     }
 
@@ -437,7 +437,8 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             guard peerShare.count == 32 else {
                 throw QUICJLSError.protocolViolation("X25519 公钥长度不是 32")
             }
-            guard let secret = QUICX25519SharedSecret(privateKey, Data(peerShare)) else {
+            guard let secret = quicX25519SharedSecret(privateKey: privateKey,
+                                                      peerPublicKey: Data(peerShare)) else {
                 throw QUICJLSError.crypto("X25519 共享密钥计算失败")
             }
             sharedSecret = secret
@@ -456,8 +457,8 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             } catch {
                 throw QUICJLSError.crypto("ML-KEM-768 解封失败：\(error)")
             }
-            guard let xSecret = QUICX25519SharedSecret(
-                privateKey, Data(peerShare.suffix(32))) else {
+            guard let xSecret = quicX25519SharedSecret(
+                privateKey: privateKey, peerPublicKey: Data(peerShare.suffix(32))) else {
                 throw QUICJLSError.crypto("混合组中的 X25519 共享密钥计算失败")
             }
             sharedSecret = kemSecret + xSecret
@@ -473,7 +474,7 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         let nonce = SHA256.hash(data: username + Data(authData))
         let key = SHA256.hash(data: password + Data(authData))
         let fakeRandom = Data(random)
-        let opened = QUICGCMOpen(Data(key), Data(nonce), fakeRandom)
+        let opened = quicGCMOpen(key: Data(key), nonce: Data(nonce), ciphertext: fakeRandom)
         // 与 Go 客户端一致：JLS 失败不立即断开，落到「普通证书链校验」；
         // JLS 成功时证书链是伪装证书，跳过链校验（CertificateVerify 仍校验）。
         jlsAuthenticated = opened?.count == 16
@@ -560,12 +561,9 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
                 }
             }
             if !configuration.insecure, !jlsAuthenticated {
-                var error: NSError?
-                let ok = QUICVerifyCertificateChain(
-                    chain, configuration.serverName, &error)
-                guard ok else {
-                    throw QUICJLSError.authentication(
-                        error?.localizedDescription ?? "服务端证书链校验失败")
+                if let errMsg = quicVerifyCertificateChain(
+                    chain, hostname: configuration.serverName) {
+                    throw QUICJLSError.authentication(errMsg)
                 }
             }
             gotCertificate = true
@@ -707,8 +705,8 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     // MARK: - ClientHello
 
     private func buildClientHello() throws -> Data {
-        let sessionID = [UInt8](QUICRandomBytes(32))
-        let random = [UInt8](QUICRandomBytes(32))
+        let sessionID = [UInt8](quicRandomBytes(32))
+        let random = [UInt8](quicRandomBytes(32))
         let seed = Data(random.prefix(16))
 
         var extensions: [UInt8] = []
@@ -848,14 +846,14 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         while true {
             let nonce = SHA256.hash(data: username + authData)
             let key = SHA256.hash(data: password + authData)
-            guard let sealed = QUICGCMSeal(Data(key), Data(nonce),
-                                           currentSeed),
+            guard let sealed = quicGCMSeal(key: Data(key), nonce: Data(nonce),
+                                           plaintext: currentSeed),
                   sealed.count == 32 else {
                 throw QUICJLSError.crypto("JLS fake random 生成失败")
             }
             fakeRandom = sealed
             if !Self.hasForbiddenRandomSuffix(fakeRandom) { break }
-            currentSeed = Data(QUICRandomBytes(16))
+            currentSeed = quicRandomBytes(16)
         }
         hello.replaceSubrange(6..<38, with: [UInt8](fakeRandom))
 

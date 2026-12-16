@@ -696,7 +696,7 @@ final class MKCPConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let conv: UInt16
 
-    private var udp: NWConnection?
+    private var udp: ManagedNWConnection?
     private var timer: DispatchSourceTimer?
     private var startTimer: DispatchSourceTimer?
     private var started = false
@@ -773,11 +773,11 @@ final class MKCPConnection: @unchecked Sendable {
                 finishStart(.failure(DialerError.badConfig("mKCP 端口非法：\(port)")))
                 return
             }
-            let connection = NWConnection(host: NWEndpoint.Host(server),
-                                          port: nwPort, using: .udp)
+            let connection = ManagedNWConnection(host: NWEndpoint.Host(server),
+                                                 port: nwPort, using: .udp)
             udp = connection
-            connection.stateUpdateHandler = { [weak self] newState in
-                guard let self else { return }
+            connection.stateUpdateHandler = { [weak self, weak connection] newState in
+                guard let self, connection != nil else { return }
                 switch newState {
                 case .ready:
                     self.activate()
@@ -943,7 +943,7 @@ final class MKCPConnection: @unchecked Sendable {
         timer = nil
         startTimer?.cancel()
         startTimer = nil
-        udp?.cancel()
+        udp?.close()
         udp = nil
         state = .terminated
         signalRead()
@@ -1375,7 +1375,7 @@ final class MKCPConnection: @unchecked Sendable {
         timer = nil
         startTimer?.cancel()
         startTimer = nil
-        udp?.cancel()
+        udp?.close()
         udp = nil
         state = .terminated
         signalRead()
@@ -1389,7 +1389,7 @@ final class MKCPConnection: @unchecked Sendable {
         timer = nil
         startTimer?.cancel()
         startTimer = nil
-        udp?.cancel()
+        udp?.close()
         udp = nil
         state = .terminated
         finishStart(.failure(error))

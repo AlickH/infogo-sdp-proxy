@@ -34,7 +34,7 @@ xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 5 \
   Tests/BugPropertyTests/Suite02_NetPacketAndDNSProps.swift \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Core/Diag.swift \
   ne/Merged/Net/SourceRewriter.swift ne/Merged/Net/RejectResponder.swift \
-  ne/Merged/Net/DnsMessage.swift ne/Merged/Net/DnsDoTConnection.swift \
+  ne/Merged/Net/DnsMessage.swift ne/Proxy/Core/ProxyStream.swift ne/Merged/Net/DnsDoTConnection.swift \
   ne/Merged/Net/DnsProxy.swift ne/Merged/Net/EndpointResolver.swift \
   ne/Merged/Net/UDPFlow.swift ne/Merged/Net/HostsResolver.swift \
   ne/Merged/Rule/WildcardMatch.swift \
@@ -81,7 +81,7 @@ xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 5 \
   -I "$BUILD" \
   Tests/BugPropertyTests/PropertyEngine.swift \
   Tests/BugPropertyTests/Suite05_WireGuardTailscaleZTProps.swift \
-  ne/Merged/Core/Diag.swift Vendor/SpotierCore/EasyTierWire/ETBLAKE2s.swift \
+  ne/Merged/Core/Diag.swift ne/Proxy/EasyTier/EasyTierWire/ETBLAKE2s.swift \
   ne/Proxy/WireGuard/Native/WGReplayWindow.swift ne/Proxy/WireGuard/Native/WGRoutingTable.swift \
   ne/Proxy/WireGuard/Native/WGCrypto.swift ne/Proxy/WireGuard/Native/WGNoise.swift \
   ne/Proxy/WireGuard/Native/WGPacketCodec.swift \

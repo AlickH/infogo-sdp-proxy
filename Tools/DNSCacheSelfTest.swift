@@ -4,7 +4,8 @@ import Network
 final class PhysicalPath: @unchecked Sendable {
     static let shared = PhysicalPath()
     var interface: NWInterface? { nil }
-    static func bind(_ fd: Int32) {}
+    @discardableResult
+    static func bind(_ fd: Int32, family: Int32 = AF_INET) -> Bool { false }
 }
 
 enum SharedStore {

@@ -3,6 +3,70 @@ import Foundation
 import Network
 import SystemConfiguration
 
+/// Tailscale 后台链路计数（线程安全）。供 `Diag` 周期采样，不参与协议逻辑。
+enum TSMetrics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var registered = false
+    nonisolated(unsafe) private static var activeDERP = 0
+    nonisolated(unsafe) private static var reconnectTotal = 0
+    nonisolated(unsafe) private static var pendingReconnect = 0
+    nonisolated(unsafe) private static var consecutiveFailures = 0
+
+    static func register() {
+        lock.lock()
+        let already = registered
+        registered = true
+        lock.unlock()
+        guard !already else { return }
+        Diag.registerLinkMetricsSource("tailscale") { TSMetrics.snapshot() }
+    }
+
+    static func derpClientStarted() {
+        lock.lock(); activeDERP += 1; lock.unlock()
+    }
+
+    static func derpDisconnected(scheduledRetry: Bool, failures: Int) {
+        lock.lock()
+        activeDERP = max(0, activeDERP - 1)
+        reconnectTotal += 1
+        consecutiveFailures = failures
+        if scheduledRetry { pendingReconnect += 1 }
+        lock.unlock()
+    }
+
+    static func reconnectDelayElapsed() {
+        lock.lock(); pendingReconnect = max(0, pendingReconnect - 1); lock.unlock()
+    }
+
+    static func pendingReconnectsCancelled(_ count: Int) {
+        guard count > 0 else { return }
+        lock.lock(); pendingReconnect = max(0, pendingReconnect - count); lock.unlock()
+    }
+
+    static func derpReady() {
+        lock.lock(); consecutiveFailures = 0; lock.unlock()
+    }
+
+    static func controlReconnect() {
+        lock.lock(); reconnectTotal += 1; lock.unlock()
+    }
+
+    static func transportStopped(activeClients: Int, pendingReconnects: Int) {
+        lock.lock()
+        activeDERP = max(0, activeDERP - activeClients)
+        pendingReconnect = max(0, pendingReconnect - pendingReconnects)
+        lock.unlock()
+    }
+
+    static func snapshot() -> ProtocolLinkMetrics {
+        lock.lock(); defer { lock.unlock() }
+        return ProtocolLinkMetrics(activeConnections: activeDERP,
+                                   reconnectCount: reconnectTotal,
+                                   inFlight: pendingReconnect,
+                                   consecutiveFailures: consecutiveFailures)
+    }
+}
+
 /// Tailscale Magicsock 传输层（实现 `WGTransport` 协议，直接挂载在 `NativeWGDevice` 上）。
 final class TSMagicTransport: WGTransport, @unchecked Sendable {
     static let discoMagic = Data([0x54, 0x53, 0xF0, 0x9F, 0x92, 0xAC])
@@ -96,6 +160,17 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private var derpMap: TSControlTypes.DERPMap?
     private var homeRegionID: Int = 0
     private var derpClients: [Int: TSDERPClient] = [:]
+    // DERP 重连的独立退避状态（每个 region 一条重连链）。
+    private var derpReconnectAttempts: [Int: Int] = [:]
+    private var derpRetryAfter: [Int: Date] = [:]
+    private var derpReconnectGenerations: [Int: UInt64] = [:]
+    private var derpReconnectGeneration: UInt64 = 0
+    private static let maxDERPClients = 16
+    private static let derpReconnectBaseDelay: TimeInterval = 2
+    private static let derpReconnectMaxDelay: TimeInterval = 60
+    private static let derpReconnectMaxExponent = 6
+    private let queue = DispatchQueue(label: "com.alick.flame.ts.magic", qos: .utility)
+    private let natpmpQueue = DispatchQueue(label: "com.alick.flame.ts.natpmp", qos: .utility)
 
     private var peersByNodeKey: [Data: PeerPathInfo] = [:]
     private var peersByDiscoKey: [Data: PeerPathInfo] = [:]
@@ -175,6 +250,9 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         let changedHome = (chosen > 0 && chosen != self.homeRegionID)
         if chosen > 0 {
             self.homeRegionID = chosen
+            if changedHome {
+                clearDERPBackoffLocked(regionID: chosen)
+            }
         }
         let isRunning = running
         let eps = localEndpoints
@@ -221,7 +299,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             lock.unlock()
             return
         }
-        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let t = DispatchSource.makeTimerSource(queue: queue)
         homeFallbackTimer = t
         lock.unlock()
 
@@ -237,7 +315,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
                 self.probeDERPTCPFallback(map: map)
             }
             // 再等待 1.5s，若 TCP 测速也未选出则执行最终兜底
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self.queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
                 self.homeFallbackTimer?.cancel()
@@ -350,7 +428,8 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         refreshLocalEndpoints()
         requestNATPMPMapping()
 
-        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        TSMetrics.register()
+        let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 20, repeating: 20)
         t.setEventHandler { [weak self] in
             guard let self else { return }
@@ -367,6 +446,10 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         stunTimer = t
         sawInitialPath = false
         lastPhysicalPathKey = ""
+        derpReconnectAttempts.removeAll()
+        derpRetryAfter.removeAll()
+        TSMetrics.pendingReconnectsCancelled(derpReconnectGenerations.count)
+        derpReconnectGenerations.removeAll()
         lock.unlock()
         t.resume()
 
@@ -389,7 +472,12 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             if !isFirst && active && changed {
                 self.stunPublicEndpoints.removeAll()
                 self.regionRTTs.removeAll()
+                self.derpReconnectAttempts.removeAll()
+                self.derpRetryAfter.removeAll()
+                TSMetrics.pendingReconnectsCancelled(self.derpReconnectGenerations.count)
+                self.derpReconnectGenerations.removeAll()
             }
+            let home = self.homeRegionID
             self.lock.unlock()
             guard !isFirst, active, changed else { return }
             self.udpTransport.rebindPhysicalInterface()
@@ -397,12 +485,13 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             self.refreshLocalEndpoints(forceNotify: true)
             self.requestNATPMPMapping()
             if let curMap { self.probeSTUNAllRegions(map: curMap) }
+            if home > 0 { self.ensureDERPConnected(regionID: home, preferred: true) }
         }
         lock.lock()
         pathMonitor?.cancel()
         pathMonitor = monitor
         lock.unlock()
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        monitor.start(queue: queue)
 
         if home > 0 {
             ensureDERPConnected(regionID: home, preferred: true)
@@ -539,6 +628,10 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         let mon = pathMonitor; pathMonitor = nil
         let clients = Array(derpClients.values)
         derpClients.removeAll()
+        let pendingReconnects = derpReconnectGenerations.count
+        derpReconnectAttempts.removeAll()
+        derpRetryAfter.removeAll()
+        derpReconnectGenerations.removeAll()
         pendingSTUN.removeAll()
         pendingDiscoPings.removeAll()
         lastInitiation.removeAll()
@@ -556,12 +649,32 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         mon?.cancel()
         udpTransport.stop()
         for c in clients { c.stop() }
+        TSMetrics.transportStopped(activeClients: clients.count, pendingReconnects: pendingReconnects)
+    }
+
+    private func clearDERPBackoffLocked(regionID: Int) {
+        derpReconnectAttempts.removeValue(forKey: regionID)
+        derpRetryAfter.removeValue(forKey: regionID)
+        if derpReconnectGenerations.removeValue(forKey: regionID) != nil {
+            TSMetrics.pendingReconnectsCancelled(1)
+        }
     }
 
     private func ensureDERPConnected(regionID: Int, preferred: Bool) {
         lock.lock()
         guard running else { lock.unlock(); return }
         if derpClients[regionID] != nil { lock.unlock(); return }
+        // 退避期内热路径（send）不允许绕过等待直接重建连接，否则会形成重连风暴。
+        if let retryAt = derpRetryAfter[regionID] {
+            guard Date() >= retryAt else { lock.unlock(); return }
+            derpRetryAfter.removeValue(forKey: regionID)
+        }
+        guard derpClients.count < Self.maxDERPClients else {
+            lock.unlock()
+            Diag.logRateLimited(.warning, "ts", key: "ts.derp.cap", window: 10,
+                                "DERP 在途连接已达上限 \(Self.maxDERPClients)，跳过 region=\(regionID)")
+            return
+        }
         guard let region = derpMap?.Regions?["\(regionID)"],
               let node = region.Nodes?.first(where: { $0.STUNOnly != true }) else {
             lock.unlock()
@@ -579,9 +692,11 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         )
         derpClients[regionID] = client
         lock.unlock()
+        TSMetrics.derpClientStarted()
 
         client.start(
             onReady: { [weak self] readyRegion in
+                self?.handleDERPReady(regionID: readyRegion)
                 self?.flushPendingInitiations(forRegion: readyRegion)
             },
             onPacket: { [weak self] srcNodeKey, payload in
@@ -593,21 +708,70 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
                 self.lastInitiation.removeValue(forKey: goneNodeKey)
                 self.lock.unlock()
             },
-            onDisconnect: { [weak self] _ in
-                guard let self else { return }
-                self.lock.lock()
-                if self.derpClients[regionID] === client {
-                    self.derpClients.removeValue(forKey: regionID)
-                }
-                let stillRunning = self.running && regionID == self.homeRegionID
-                self.lock.unlock()
-                if stillRunning {
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                        self?.ensureDERPConnected(regionID: regionID, preferred: true)
-                    }
-                }
+            onDisconnect: { [weak self, weak client] error in
+                guard let self, let client else { return }
+                self.handleDERPDisconnect(regionID: regionID, client: client, error: error)
             }
         )
+    }
+
+    private func handleDERPReady(regionID: Int) {
+        lock.lock()
+        let hadPendingReconnect = derpReconnectGenerations.removeValue(forKey: regionID) != nil
+        derpReconnectAttempts.removeValue(forKey: regionID)
+        derpRetryAfter.removeValue(forKey: regionID)
+        lock.unlock()
+        if hadPendingReconnect { TSMetrics.reconnectDelayElapsed() }
+        TSMetrics.derpReady()
+    }
+
+    private func handleDERPDisconnect(regionID: Int, client: TSDERPClient, error: Error?) {
+        lock.lock()
+        guard self.derpClients[regionID] === client else {
+            lock.unlock()
+            return
+        }
+        self.derpClients.removeValue(forKey: regionID)
+        let stillRunning = running
+        let isHome = (regionID == homeRegionID)
+        let attempt = (derpReconnectAttempts[regionID] ?? 0) + 1
+        derpReconnectAttempts[regionID] = attempt
+        let exponent = min(attempt - 1, Self.derpReconnectMaxExponent)
+        let base = min(Self.derpReconnectMaxDelay,
+                       Self.derpReconnectBaseDelay * pow(2.0, Double(exponent)))
+        let delay = min(Self.derpReconnectMaxDelay, base * Double.random(in: 0.75...1.25))
+        derpRetryAfter[regionID] = Date().addingTimeInterval(delay)
+        var reconnectGeneration: UInt64?
+        if stillRunning && isHome {
+            derpReconnectGeneration &+= 1
+            reconnectGeneration = derpReconnectGeneration
+            derpReconnectGenerations[regionID] = derpReconnectGeneration
+        }
+        lock.unlock()
+
+        TSMetrics.derpDisconnected(scheduledRetry: stillRunning && isHome, failures: attempt)
+        let reason = error?.localizedDescription ?? "连接被对端关闭"
+        Diag.log(.warning, "ts", "DERP region=\(regionID) 断开（连续第 \(attempt) 次）：\(reason)，"
+                 + String(format: "%.1fs", delay) + " 后重连")
+        guard let generation = reconnectGeneration else { return }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.derpReconnectDelayElapsed(regionID: regionID, generation: generation)
+        }
+    }
+
+    private func derpReconnectDelayElapsed(regionID: Int, generation: UInt64) {
+        lock.lock()
+        guard derpReconnectGenerations[regionID] == generation else {
+            lock.unlock()
+            return
+        }
+        derpReconnectGenerations.removeValue(forKey: regionID)
+        let shouldRetry = running && homeRegionID == regionID
+        if shouldRetry { derpRetryAfter.removeValue(forKey: regionID) }
+        lock.unlock()
+        TSMetrics.reconnectDelayElapsed()
+        guard shouldRetry else { return }
+        ensureDERPConnected(regionID: regionID, preferred: true)
     }
 
     /// DERP 通道就绪时，立即补发 5 秒内因冷启动（尚未选出 HomeDERP 或 DERP 未就绪）滞留的 WG Handshake Initiation。
@@ -1551,7 +1715,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         let candidates = Array(custom) + Array(official)
         guard !candidates.isEmpty else { return }
 
-        let probeQueue = DispatchQueue.global(qos: .utility)
+        let probeQueue = queue
         for region in candidates {
             guard let node = region.Nodes?.first(where: { $0.STUNOnly != true }) else { continue }
             let host = node.effectiveDialHost
@@ -1613,7 +1777,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private func requestNATPMPMapping() {
         let localPort = udpTransport.boundPort4
         guard localPort > 0 else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        natpmpQueue.async { [weak self] in
             guard let self, let gw = Self.defaultIPv4Gateway() else { return }
             guard let transport = DirectUDPTransport(host: gw, port: 5351) else { return }
             defer { transport.close() }

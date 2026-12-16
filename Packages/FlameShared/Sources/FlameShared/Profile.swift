@@ -1730,7 +1730,11 @@ public struct Profile: Equatable, Sendable {
                           section: "密钥"),
                     .init("host-key", "Host Key",
                           hint: "服务端公钥（base64 或 ssh-ed25519 AAAA...），多个用逗号分隔",
-                          section: "选项", help: "留空则不校验服务端公钥。"),
+                          section: "选项",
+                          help: "默认必填：留空会拒绝连接。值取自服务端公钥，用于校验服务端身份。"),
+                    .init("skipVerify", "跳过 Host Key 校验", toggle: true,
+                          section: "选项",
+                          help: "仅在可信内网调试时打开：不校验服务端公钥（留空 host-key 也会放行），存在中间人风险。"),
                 ]
 
             case "masque":

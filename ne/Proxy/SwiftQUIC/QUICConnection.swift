@@ -443,8 +443,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let serverName: String?
         let policy: String
     }
+    private static let maxSessionBlobSize = 8192
     private var sessionCacheKey: SessionCacheKey?
     private var resumptionSession: Data?
+    private var earlyDataMaxBytes: UInt64 = 0
     private var earlyPeerTransportParameters: QUICPeerTransportParameters?
     private var pendingEarlyDataRejection = false
 
@@ -821,7 +823,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let sequence = self.peerConnectionIDs.keys.sorted().first
             let cid = sequence.flatMap { self.peerConnectionIDs[$0]?.cid }
                 ?? (self.serverConnectionID ?? self.destinationConnectionID)
-            var challenge = [UInt8](QUICRandomBytes(8))
+            var challenge = [UInt8](quicRandomBytes(8))
             if challenge.count != 8 {
                 challenge = (0..<8).map { _ in UInt8.random(in: 0...255) }
             }
@@ -1110,8 +1112,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         guard let endpointPort = NWEndpoint.Port(rawValue: targetPort) else {
             return nil
         }
-        let connection = NWConnection(host: NWEndpoint.Host(host),
-                                      port: endpointPort, using: parameters)
+        let connection = ManagedNWConnection(host: NWEndpoint.Host(host),
+                                             port: endpointPort, using: parameters)
         return QUICPath(connection: connection)
     }
 
@@ -1414,11 +1416,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
         while localConnectionIDs.count < target {
             let sequence = nextLocalConnectionIDSequence
             nextLocalConnectionIDSequence += 1
-            var cid = [UInt8](QUICRandomBytes(8))
+            var cid = [UInt8](quicRandomBytes(8))
             if cid.count != 8 {
                 cid = (0..<8).map { _ in UInt8.random(in: 0...255) }
             }
-            var token = [UInt8](QUICRandomBytes(16))
+            var token = [UInt8](quicRandomBytes(16))
             if token.count != 16 {
                 token = (0..<16).map { _ in UInt8.random(in: 0...255) }
             }
@@ -1633,7 +1635,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     static func randomConnectionID() -> [UInt8] {
-        [UInt8](QUICRandomBytes(8))
+        [UInt8](quicRandomBytes(8))
     }
 
     private func makeCongestionControl() -> QUICCongestionControl {
@@ -1672,6 +1674,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     // MARK: - 0-RTT / 会话恢复
 
     private func prepareSessionResumption() {
+        earlyDataMaxBytes = 0
         guard let cache = configuration.sessionCache else { return }
         let alpn = configuration.alpn.first ?? ""
         let key = SessionCacheKey(host: host, port: port, alpn: alpn,
@@ -1682,7 +1685,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
                                       alpn: key.alpn, serverName: key.serverName,
                                       policy: key.policy)
         else { return }
+        guard !entry.session.isEmpty, entry.session.count <= Self.maxSessionBlobSize else {
+            qlog?.event("connectivity:session_resumption_rejected", [
+                "bytes": entry.session.count,
+                "limit": Self.maxSessionBlobSize,
+            ])
+            return
+        }
         resumptionSession = entry.session
+        if let ticket = try? SwiftQUICSessionTicket.decode(entry.session) {
+            earlyDataMaxBytes = UInt64(ticket.maxEarlyDataSize)
+        }
         guard let cached = try? QUICPeerTransportParameters.parse(
             [UInt8](entry.peerTransportParameters)) else {
             qlog?.event("connectivity:session_resumption_uncached_params", [:])
@@ -1706,6 +1719,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func handleSessionTicket(_ blob: Data) {
         stats.sessionTicketsReceived += 1
         qlog?.event("connectivity:session_ticket", ["bytes": blob.count])
+        guard !blob.isEmpty, blob.count <= Self.maxSessionBlobSize else {
+            qlog?.event("connectivity:session_ticket_rejected", [
+                "bytes": blob.count,
+                "limit": Self.maxSessionBlobSize,
+            ])
+            return
+        }
         guard let cache = configuration.sessionCache,
               let key = sessionCacheKey,
               let transportParams = tls?.peerTransportParams else { return }
@@ -1722,6 +1742,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func handleEarlyDataRejection() {
         stats.earlyDataRejected = true
         earlyDataKeys = QUICKeySet()
+        earlyDataMaxBytes = 0
         qlog?.event("connectivity:early_data_rejected", [:])
         var releasedBytes = 0
         for (_, packet) in sentPackets[.application] ?? [:] {
@@ -1852,7 +1873,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 if let configured = configuration.statelessResetToken, configured.count == 16 {
                     localStatelessResetToken = configured
                 } else {
-                    var resetToken = [UInt8](QUICRandomBytes(16))
+                    var resetToken = [UInt8](quicRandomBytes(16))
                     if resetToken.count != 16 {
                         resetToken = (0..<16).map { _ in UInt8.random(in: 0...255) }
                     }
@@ -2624,6 +2645,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 let alert = UInt8(truncatingIfNeeded: code & 0xff)
                 closeWithError(.tls(Self.tlsAlertMessage(alert, reason: reason)),
                                code: .noError, application: false, sendClose: false)
+            } else if frameType == nil && code == 0x100 {
+                // HTTP/3 H3_NO_ERROR：对端正常回收连接，不是传输失败。
+                closeWithError(.peerGracefulClose(code, reason), code: .noError,
+                               application: false, sendClose: false)
             } else {
                 let message = "对端关闭（code=\(code)，"
                     + "frame=\(frameType.map(String.init) ?? "app")，\(reason)）"
@@ -3838,22 +3863,32 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// application 包号空间；丢包重传会自然落到 1-RTT 路径。
     private func sendEarlyDataIfNeeded() {
         guard !connectedOnce, let write = earlyDataKeys.write else { return }
+        guard earlyDataMaxBytes > 0 else { return }
         let space = QUICPacketSpace.application
         // 0-RTT 包在建握手密钥之前发出，DCID 仍是客户端随机选的 ODCID。
         let destination = destinationConnectionID
         let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
         while true {
+            let sentBeforePacket = UInt64(max(0, stats.earlyDataBytesSent))
+            guard sentBeforePacket < earlyDataMaxBytes else { break }
             var writer = QUICWriter()
             var sentFrames: [QUICSentFrame] = []
             while writer.count < payloadLimit {
+                let sentSoFar = UInt64(max(0, stats.earlyDataBytesSent))
+                guard sentSoFar < earlyDataMaxBytes else { break }
+                let remainingQuota = earlyDataMaxBytes - sentSoFar
                 if bytesInFlight > 0,
                    bytesInFlight + writer.count + 100
                     > congestionControl.congestionWindow,
                    !sentFrames.isEmpty {
                     break
                 }
-                guard let chunk = nextStreamChunk(
-                    maxBytes: payloadLimit - writer.count) else {
+                let frameBudget = payloadLimit - writer.count
+                let maxEarlyChunk = Int(min(UInt64(frameBudget), remainingQuota))
+                guard maxEarlyChunk > 0,
+                      let chunk = nextStreamChunk(
+                          maxBytes: frameBudget,
+                          maxDataBytes: maxEarlyChunk) else {
                     break
                 }
                 QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
@@ -4370,8 +4405,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
         return nil
     }
 
-    private func nextStreamChunk(maxBytes: Int) -> StreamChunk? {
+    private func nextStreamChunk(maxBytes: Int, maxDataBytes: Int? = nil) -> StreamChunk? {
         guard maxBytes > 12 else { return nil }
+        let dataLimit: Int
+        if let cap = maxDataBytes {
+            guard cap > 0 else { return nil }
+            dataLimit = min(maxBytes, cap)
+        } else {
+            dataLimit = maxBytes
+        }
         let connectionSent = connectionSentTotal
         for id in orderedStreamIDs {
             guard let stream = streams[id], !stream.cancelled, !stream.sendStopped else {
@@ -4396,7 +4438,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     continue
                 }
             }
-            let retransmit = retransmitStreamChunk(stream: stream, maxBytes: maxBytes)
+            let retransmit = retransmitStreamChunk(stream: stream, maxBytes: dataLimit)
             updateSendableStream(stream)
             if let chunk = retransmit {
                 return chunk
@@ -4412,7 +4454,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 ? stream.maxStreamData - stream.sentOffset : 0
             let connectionRoom = peerMaxData > connectionSent
                 ? peerMaxData - connectionSent : 0
-            let allowed = min(streamRoom, connectionRoom, UInt64(maxBytes))
+            let allowed = min(streamRoom, connectionRoom, UInt64(dataLimit))
             guard allowed > 0 else {
                 if streamRoom == 0, stream.streamDataBlockedSentAt != stream.maxStreamData {
                     stream.streamDataBlockedSentAt = stream.maxStreamData
@@ -4606,7 +4648,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             log("timer rxPkt=\(stats.packetsReceived) txPkt=\(stats.packetsSent) rxData=\(receivedDataTotal) cons=\(consumedDataTotal) maxData=\(localMaxData) inFlight=\(bytesInFlight) pendCtrl=\(pendingReliableControls.count - pendingReliableControlsHead) s=[\(sinfo)]")
         }
         if now >= idleDeadline {
-            let error = connectedOnce ? QUICError.closed("空闲超时") : QUICError.timeout
+            let error = connectedOnce ? QUICError.idleTimeout : QUICError.timeout
             closeWithError(error, code: .noError, application: connectedOnce)
             return
         }
@@ -5057,10 +5099,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
 // MARK: - 路径与连接 ID
 
-/// 一条 UDP 路径（NWConnection）。迁移时会同时存在新旧两条路径：
+/// 一条 UDP 路径（`ManagedNWConnection`）。迁移时会同时存在新旧两条路径：
 /// 新路径验证通过后成为 active，旧路径只保留接收，处理乱序包。
 final class QUICPath: @unchecked Sendable {
-    let connection: NWConnection?
+    let connection: ManagedNWConnection?
     let posixFD: Int32
     var readSource: DispatchSourceRead?
     /// 客户端路径拥有这条传输；服务端路径由监听器按远端 endpoint
@@ -5069,7 +5111,7 @@ final class QUICPath: @unchecked Sendable {
     var ready = false
     var cancelled = false
 
-    init(connection: NWConnection, ownsTransport: Bool = true) {
+    init(connection: ManagedNWConnection, ownsTransport: Bool = true) {
         self.connection = connection
         self.posixFD = -1
         self.ownsTransport = ownsTransport
@@ -5090,9 +5132,7 @@ final class QUICPath: @unchecked Sendable {
         } else if posixFD >= 0 && ownsTransport {
             Darwin.close(posixFD)
         }
-        if ownsTransport {
-            connection?.cancel()
-        }
+        connection?.close()
     }
 
     deinit {
@@ -5102,9 +5142,7 @@ final class QUICPath: @unchecked Sendable {
         } else if posixFD >= 0 && ownsTransport && !cancelled {
             Darwin.close(posixFD)
         }
-        if ownsTransport {
-            connection?.cancel()
-        }
+        connection?.close()
     }
 }
 

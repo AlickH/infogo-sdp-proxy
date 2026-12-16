@@ -21,6 +21,8 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     /// 密文发送缓冲上限：超过后暂停消费 writeQueue，把底层 TCP 背压真实传导给上层
     /// （避免发送回调提前完成导致 outbox 无限膨胀、触发内存拷贝退化或 NE 内存超限）。
     private static let maxOutboxBytes = 512 * 1024
+    /// 写队列待发送明文总字节上限：防止上层持续 send 不等待回调导致内存无界堆积。
+    private static let maxWriteQueueBytes = 4 * 1024 * 1024
     private static let readChunkSize = 262_144
 
     private struct PendingWrite {
@@ -48,6 +50,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private var pendingReadMax = 0
     private var writeQueue: [PendingWrite] = []
     private var writeQueueHead = 0
+    private var queuedWriteBytes = 0
     private var writing = false
     private var closeNotifyRequested = false
     private var closeNotifySent = false
@@ -287,6 +290,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     }
 
     private func drainPendingWrites() -> [PendingWrite] {
+        queuedWriteBytes = 0
         guard writeQueueHead < writeQueue.count else {
             writeQueue.removeAll()
             writeQueueHead = 0
@@ -305,25 +309,41 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         while writeQueueHead < writeQueue.count && outbox.count < Self.maxOutboxBytes {
             let item = writeQueue[writeQueueHead]
             let remaining = item.data.count - item.offset
-            let slice: Data = item.offset == 0
+            if remaining <= 0 {
+                popWriteHead()
+                let completion = item.completion
+                queue.async { completion(nil) }
+                continue
+            }
+            let budget = Self.maxOutboxBytes - outbox.count
+            let chunkLen = min(remaining, budget)
+            let start = item.data.startIndex + item.offset
+            let slice: Data = (item.offset == 0 && chunkLen == item.data.count)
                 ? item.data
-                : item.data[(item.data.startIndex + item.offset)..<item.data.endIndex]
+                : item.data[start..<(start + chunkLen)]
             var consumed: UInt = 0
             var error: NSError?
             let status = client.write(slice, consumed: &consumed, error: &error)
             drainOutput()
-            let advance = Int(consumed)
+            let advance = min(Int(consumed), remaining)
             switch status {
             case .OK:
+                if advance > 0 {
+                    queuedWriteBytes = max(0, queuedWriteBytes - advance)
+                }
                 if advance >= remaining {
                     popWriteHead()
                     let completion = item.completion
                     queue.async { completion(nil) }
-                } else {
+                } else if advance > 0 {
                     writeQueue[writeQueueHead].offset += advance
+                } else {
+                    flushOutbox()
+                    return
                 }
             case .wantRead:
                 if advance > 0 {
+                    queuedWriteBytes = max(0, queuedWriteBytes - advance)
                     if advance >= remaining {
                         popWriteHead()
                         let completion = item.completion
@@ -337,6 +357,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
                 return
             case .wantWrite:
                 if advance > 0 {
+                    queuedWriteBytes = max(0, queuedWriteBytes - advance)
                     if advance >= remaining {
                         popWriteHead()
                         let completion = item.completion
@@ -392,6 +413,12 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
                 self.queue.async { completion(DialerError.transport("TLS 尚未完成握手")) }
                 return
             }
+            if self.queuedWriteBytes + data.count > Self.maxWriteQueueBytes {
+                let err = DialerError.transport("TLS 发送队列超过上限（\(Self.maxWriteQueueBytes) 字节）")
+                self.queue.async { completion(err) }
+                return
+            }
+            self.queuedWriteBytes += data.count
             self.writeQueue.append(PendingWrite(data: data, completion: completion))
             self.pump()
         }

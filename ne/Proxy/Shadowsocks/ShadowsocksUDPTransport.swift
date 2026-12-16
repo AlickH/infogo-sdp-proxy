@@ -8,7 +8,7 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private static let zeroNonce = Data(repeating: 0, count: 12)
     private static let maxQueuedReplies = 1024
 
-    private let connection: NWConnection
+    private let connection: ManagedNWConnection
     private let queue: DispatchQueue
     private let method: ShadowsocksMethod
     private let masterKey: Data
@@ -30,10 +30,18 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.queue = queue
         let params = NWParameters.udp
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: server)
-        self.connection = NWConnection(
+        self.connection = ManagedNWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
             using: params)
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.close()
+            default:
+                break
+            }
+        }
         connection.start(queue: queue)
         readNext()
     }
@@ -116,7 +124,7 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         pushQueue = nil
         pushHandler = nil
         lock.unlock()
-        connection.cancel()
+        connection.close()
         semaphore.signal()
         if let q, let h {
             q.async { h(nil) }

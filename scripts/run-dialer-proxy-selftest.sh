@@ -193,28 +193,8 @@ BIN="$D/probe"
 OBJ_DIR="$D/objc"
 mkdir -p "$OBJ_DIR"
 PROBE_OBJS=()
-for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
-          ne/Proxy/Hysteria/HysteriaQUICC.mm ne/Proxy/Reality/RealityTLS.mm \
-          ne/Proxy/MASQUE/MASQUEC.mm ne/Proxy/SSH/SSHClient.mm \
-          ne/Proxy/Core/BoringTLS.mm ne/MITM/MITMTLSServer.mm \
-          ne/Merged/OpenVPNTLS.mm; do
-    obj="$OBJ_DIR/$(basename "$mm" .mm).o"
-    if [ ! -f "$obj" ] || [ "$mm" -nt "$obj" ]; then
-        clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
-            -I "$SELFTEST_TRANSPORT_FW/SDPTransport.framework/Headers" \
-            -IVendor/libssh2/include -c "$mm" -o "$obj"
-    fi
-    PROBE_OBJS+=("$obj")
-done
 QJS_DIR="$D/qjs"
 mkdir -p "$QJS_DIR"
-for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c flame_js.c; do
-    obj="$QJS_DIR/${f%.c}.o"
-    if [ ! -f "$obj" ] || [ "Vendor/QuickJS/$f" -nt "$obj" ]; then
-        clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$obj"
-    fi
-    PROBE_OBJS+=("$obj")
-done
 build_probe() {
     swiftc -O -swift-version 6 -strict-concurrency=minimal -DBORING_TLS \
         ${PROXY_SOURCES} \
@@ -222,15 +202,10 @@ build_probe() {
         ne/MITM/*.swift ne/HTTP/*.swift ne/Capture/*.swift ne/Pipeline/RewriteConfig.swift \
         "${PROBE_OBJS[@]}" \
         Tools/DialerProxySelfTest/main.swift \
-        -import-objc-header ne/bridge.h \
-        -F "$SELFTEST_TRANSPORT_FW" -framework SDPTransport \
-        -F "$SELFTEST_TSBRIDGE_FW" -framework Tsbridge \
+         -framework Tsbridge \
         Vendor/libssh2/lib/libssh2.a \
         -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml -lresolv \
-        -lc++ \
-        -Xlinker -rpath -Xlinker "$SELFTEST_TRANSPORT_FW" \
-        -Xlinker -rpath -Xlinker "$SELFTEST_TSBRIDGE_FW" \
-        -o "$BIN" 2>"$D/build.log"
+        ne/MITM/MITMTLSServer.swift -framework Security -framework JavaScriptCore -o "$BIN" 2>"$D/build.log"
 }
 
 # 并行开发时别的 agent 可能在编译窗口内改源码（swiftc 直接报

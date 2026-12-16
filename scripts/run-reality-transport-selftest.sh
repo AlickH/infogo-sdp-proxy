@@ -60,8 +60,7 @@ info "依赖检查"
 [ -x "$SING_BOX_BIN" ] || fail "需要 sing-box 1.13+：SING_BOX_BIN=/path/to/sing-box $0"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 
 PIDS=()
@@ -72,7 +71,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-FW="$SELFTEST_TRANSPORT_FW"
 UUID="b831381d-6324-4d53-ad4f-8cda48b30811"
 PASSWORD="reality-transport-pass"
 SNI="www.apple.com"
@@ -109,18 +107,9 @@ enum SSRandom {
     }
 }
 EOF
-retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o" \
-    || fail "RealityTLS.mm 编译失败"
-retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o" \
-    || fail "QUICTLSBridge.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal \
     -suppress-warnings -parse-as-library \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
+    "${SELFTEST_INCLUDES[@]}"  \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
@@ -146,11 +135,11 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/Reality/RealityVision.swift \
     ne/Merged/Net/UDPFlow.swift \
-    "$D/ProbeStub.swift" "$D/RealityTLS.o" "$D/QUICTLSBridge.o" \
+    "$D/ProbeStub.swift"   \
     Tools/RealityTransportSelfTest.swift \
-    -F "$FW" -framework SDPTransport -framework Foundation \
-    -framework Network -framework Security -lc++ \
-    -o "$D/probe" || fail "REALITY 传输探针编译失败"
+      -framework Foundation \
+    -framework Network -framework Security  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe" || fail "REALITY 传输探针编译失败"
 PROBE="$D/probe"
 
 # ── 服务端依赖：TCP echo + REALITY fallback dest ────────────────────

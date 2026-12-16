@@ -7,7 +7,7 @@
 #   - 本机可用 tcp 端口：官方 21220，Swift 节点 23002/23003
 #
 # 流程：
-#   1. 编译 Tools/EasyTierWireInteropTest.swift + Vendor/SpotierCore 为 CLI
+#   1. 编译 Tools/EasyTierWireInteropTest.swift + ne/Proxy/EasyTier 为 CLI
 #   2. 起官方节点：--secure-mode，tcp://127.0.0.1:21220
 #   3. 起两个 Swift 节点（都 secure mode）：B 连官方，A 同时连官方与 B
 #   4. A 向 B 发 ICMP Echo 与 UDP:9999，断言双向都通

@@ -48,8 +48,7 @@ info "依赖检查"
 [ -x "$MIHOMO" ] || fail "需要 mihomo：MIHOMO_BIN=/path/to/mihomo $0（仓库内默认 build/servers/mihomo/mihomo）"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 
 free_port() {
@@ -270,23 +269,11 @@ REALITY_LISTENERS=$(grep -c "proxy listening at" "$D/mihomo-reality.log")
 
 # ── 编译探针 ────────────────────────────────────────────────────────
 info "编译 REALITY 链式探针（生产 DialerRegistry / ChainedProxyDialer / 协议层）"
-FW="$SELFTEST_TRANSPORT_FW"
 PROBE_OBJS=()
-for mm in ne/Proxy/Reality/RealityTLS.mm ne/Proxy/SwiftQUIC/QUICTLSBridge.mm; do
-    obj="$D/objc/$(basename "$mm" .mm).o"
-    if [ ! -f "$obj" ] || [ "$mm" -nt "$obj" ]; then
-        retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-            "${SELFTEST_INCLUDES[@]}" \
-            -I "$FW/SDPTransport.framework/Headers" \
-            -c "$mm" -o "$obj" || fail "$mm 编译失败"
-    fi
-    PROBE_OBJS+=("$obj")
-done
 build_probe() {
     swiftc -O -swift-version 6 -strict-concurrency=minimal \
         -suppress-warnings \
-        -import-objc-header Tools/RealitySelfTest/bridge.h \
-        "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
+        "${SELFTEST_INCLUDES[@]}"  \
         ne/Proxy/Core/ProxyStream.swift \
         ne/Proxy/Core/ProxyTransport.swift \
         ne/Proxy/Core/ShadowTLS.swift \
@@ -325,9 +312,9 @@ build_probe() {
         Tools/RealityChainSelfTest/RegistryStubs.swift \
         "${PROBE_OBJS[@]}" \
         Tools/RealityChainSelfTest/main.swift \
-        -F "$FW" -framework SDPTransport -framework Foundation \
-        -framework Network -framework Security -lc++ \
-        -o "$D/probe" 2>"$D/build.log"
+          -framework Foundation \
+        -framework Network -framework Security  \
+        ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe" 2>"$D/build.log"
 }
 retry_build build_probe || {
     echo "探针编译失败：" >&2

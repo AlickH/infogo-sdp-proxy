@@ -1,3 +1,2 @@
-#import "RealityTLS.h"
-// JLS.swift（VLESS/Trojan 的 jls-opts）用 QUICTLSBridge 的 AES-256-GCM。
+// RealityTLS 已迁至纯 Swift；仅保留 QUICTLSBridge 供 SwiftQUIC 使用
 #import "QUICTLSBridge.h"

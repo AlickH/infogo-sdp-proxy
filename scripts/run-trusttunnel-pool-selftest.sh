@@ -177,39 +177,40 @@ echo "    池参数 max-connections=${MAXC} min-streams=${MINS} max-streams=${MA
 # ---------------------------------------------------------------------------
 build_harness() {
     source scripts/selftest-env.sh
-    local obj_dir="${WORK_DIR}/objc"
-    mkdir -p "${obj_dir}" "$(dirname "${BIN}")"
-    local objects=()
-    local mm obj
-    for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
-              ne/Proxy/Hysteria/HysteriaQUICC.mm ne/Proxy/Reality/RealityTLS.mm \
-              ne/Proxy/MASQUE/MASQUEC.mm ne/Proxy/SSH/SSHClient.mm \
-              ne/Merged/OpenVPNTLS.mm; do
-        obj="${obj_dir}/$(basename "${mm}" .mm).o"
-        if [ ! -f "${obj}" ] || [ "${mm}" -nt "${obj}" ]; then
-            clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
-                -I "${SELFTEST_TRANSPORT_FW}/SDPTransport.framework/Headers" \
-                -IVendor/libssh2/include -c "${mm}" -o "${obj}"
-        fi
-        objects+=("${obj}")
+    mkdir -p "$(dirname "${BIN}")"
+    # FlameShared 已是独立包：先构建其模块与静态库，主编译只链接产物，
+    # 不再把 FlameShared 源码重复编进探针（与 run-native-probe-selftest.sh 一致）。
+    swift build --package-path Packages/FlameShared -c release \
+        > "${WORK_DIR}/flameshared-build.log" 2>&1 || return 1
+    local flameshared_mod="${ROOT}/Packages/FlameShared/.build/release"
+    local ne_sources=()
+    local _f
+    for _f in "${SELFTEST_NE_SOURCES[@]}"; do
+        case "${_f}" in
+            *FlameShared*) ;;
+            *) ne_sources+=("${_f}") ;;
+        esac
     done
-    swiftc -O -swift-version 5 \
-        ${PROXY_SOURCES} \
-        "${SELFTEST_NE_SOURCES[@]}" \
-    Tools/MITMRuntimeTestStub.swift \
-    ne/MITM/NWBridge.swift \
-    ne/Capture/PcapRecorder.swift \
-        "${objects[@]}" \
+    # PROXY_SOURCES 与 SELFTEST_NE_SOURCES 存在大面积重叠（EasyTier 全套），
+    # swiftc 对重复输入文件报错，合并前按路径去重（保持首次出现次序）。
+    local all_sources=()
+    local _seen=" "
+    local _src
+    for _src in ${PROXY_SOURCES} "${ne_sources[@]}"; do
+        case "${_seen}" in
+            *" ${_src} "*) ;;
+            *) _seen="${_seen}${_src} "; all_sources+=("${_src}") ;;
+        esac
+    done
+    swiftc -O -swift-version 5 -DBORING_TLS \
+        -I "${flameshared_mod}" \
+        "${all_sources[@]}" \
+    ne/MITM/*.swift ne/HTTP/*.swift ne/Capture/*.swift ne/Pipeline/RewriteConfig.swift \
         Tools/TrustTunnelPoolSelfTest/main.swift \
-        -import-objc-header ne/bridge.h \
-        -F "${SELFTEST_TRANSPORT_FW}" -framework SDPTransport \
-        -F "${SELFTEST_TSBRIDGE_FW}" -framework Tsbridge \
-        Vendor/libssh2/lib/libssh2.a \
-        -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml -lresolv \
-        -lc++ \
-        -Xlinker -rpath -Xlinker "${SELFTEST_TRANSPORT_FW}" \
-        -Xlinker -rpath -Xlinker "${SELFTEST_TSBRIDGE_FW}" \
-        -o "${BIN}"
+         "${flameshared_mod}/libFlameShared.a" \
+        -lresolv \
+        -framework NetworkExtension -framework Network \
+        -framework Security -framework JavaScriptCore -o "${BIN}"
 }
 
 if [ -n "${TT_SELFTEST_BIN:-}" ]; then

@@ -47,7 +47,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ ! -x build/easytier-p2p-test ]] \
-  || find Vendor/SpotierCore ne/Proxy/SwiftQUIC \
+  || find ne/Proxy/EasyTier ne/Proxy/SwiftQUIC \
        scripts/easytier-wire-p2p-test.swift \
        -newer build/easytier-p2p-test | grep -q .; then
   echo "==> 编译 Swift P2P 验收工具"

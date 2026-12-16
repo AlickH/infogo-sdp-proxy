@@ -39,14 +39,6 @@ WORK="$ROOT/build/mkcp"
 mkdir -p "$WORK"
 
 # JLS.swift（VLESS/Trojan 的 jls-opts）用 QUICTLSBridge 的 AES-256-GCM。
-FW="$SELFTEST_TRANSPORT_FW"
-cat > "$WORK/jls-bridge.h" <<'JLSBRIDGE'
-#import <Foundation/Foundation.h>
-#import "QUICTLSBridge.h"
-JLSBRIDGE
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
-    -I "$FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$WORK/QUICTLSBridge.o"
 
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 XRAY="${XRAY:-$ROOT/build/xray}"
@@ -54,7 +46,7 @@ PY="${PYTHON:-python3}"
 UUID="b831381d-6324-4d53-ad4f-8cda48b30811"
 
 missing=0
-for tool in "$PY" openssl swiftc; do
+for tool in "$PY" openssl swiftc; do ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -framework Security 
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "缺少依赖：$tool" >&2
         missing=1
@@ -80,8 +72,6 @@ PY
 echo "==> 编译 mKCP 自检（真实 VMessDialer / VLESSDialer / MKCP）"
 swiftc -swift-version 6 -O -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
-    -import-objc-header "$WORK/jls-bridge.h" \
-    -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/MKCP.swift \
@@ -98,8 +88,8 @@ swiftc -swift-version 6 -O -suppress-warnings \
     ne/Proxy/Core/GRPCTransport.swift \
     Tools/RealityShadowSelfTestSupport.swift \
     Tools/MKCPSelfTest/main.swift \
-    "$WORK/QUICTLSBridge.o" -F "$FW" -framework SDPTransport -framework Network -framework Security -framework Foundation \
-    -Xlinker -rpath -Xlinker "$FW" -lc++ -o "$WORK/mkcp-selftest"
+       -framework Network -framework Security -framework Foundation \
+      ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$WORK/mkcp-selftest"
 SELFTEST="$WORK/mkcp-selftest"
 
 TCP_ECHO_PORT=$(free_port)

@@ -18,6 +18,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   "$ROOT/ne/Merged/Core/EngineProtocol.swift" \
   "$ROOT/ne/Merged/Core/Diag.swift" \
   "$ROOT/ne/Merged/Net/DnsMessage.swift" \
+  "$ROOT/ne/Proxy/Core/ProxyStream.swift" \
   "$ROOT/ne/Merged/Net/DnsDoTConnection.swift" \
   "$ROOT/ne/Merged/Net/DnsProxy.swift" \
   "$ROOT/Tools/DNSCacheSelfTest.swift" \

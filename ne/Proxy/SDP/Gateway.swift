@@ -21,18 +21,18 @@ enum GatewayError: Error, CustomStringConvertible {
 
 /// 已建立的网关隧道（原始 TCP 流）
 final class Tunnel: @unchecked Sendable {
-    let conn: NWConnection
+    let conn: ManagedNWConnection
     private let queue = DispatchQueue(label: "sdp.tunnel")
     private var pending: Data = Data()
     private var pendingOffset = 0
     private var closed = false
 
-    init(conn: NWConnection) {
+    init(conn: ManagedNWConnection) {
         self.conn = conn
     }
 
     deinit {
-        conn.cancel()
+        conn.close()
     }
 
     func send(_ data: Data) async throws {
@@ -137,7 +137,7 @@ final class Tunnel: @unchecked Sendable {
         }
     }
 
-    func cancel() { conn.cancel() }
+    func cancel() { conn.close() }
 }
 
 enum Gateway {
@@ -175,7 +175,7 @@ enum Gateway {
         tcp.noDelay = true
         let params = NWParameters(tls: tls, tcp: tcp)
         Self.configureParameters?(params, ip)
-        let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
+        let conn = ManagedNWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
         try await waitReady(conn, timeout: timeout)
 
         let tunnel = Tunnel(conn: conn)
@@ -251,21 +251,27 @@ enum Gateway {
         return tunnel
     }
 
-    private static func waitReady(_ conn: NWConnection, timeout: TimeInterval) async throws {
+    private static func waitReady(_ conn: ManagedNWConnection, timeout: TimeInterval) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let once = ResumeOnce()
-            conn.stateUpdateHandler = { state in
+            let once = OnceFlag()
+            conn.stateUpdateHandler = { [weak conn] state in
+                guard let conn else { return }
                 switch state {
-                case .ready: once.run { cont.resume() }
-                case .failed(let e): once.run { cont.resume(throwing: GatewayError.connect(e.localizedDescription)) }
-                case .cancelled: once.run { cont.resume(throwing: GatewayError.connect("已取消")) }
+                case .ready:
+                    conn.stateUpdateHandler = nil
+                    if once.fire() { cont.resume() }
+                case .failed(let e):
+                    conn.close()
+                    if once.fire() { cont.resume(throwing: GatewayError.connect(e.localizedDescription)) }
+                case .cancelled:
+                    if once.fire() { cont.resume(throwing: GatewayError.connect("已取消")) }
                 default: break
                 }
             }
             conn.start(queue: .global())
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.run {
-                    conn.cancel()
+                if once.fire() {
+                    conn.close()
                     cont.resume(throwing: GatewayError.connect("超时"))
                 }
             }

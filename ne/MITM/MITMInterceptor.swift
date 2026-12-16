@@ -24,11 +24,6 @@ import Foundation
 /// 连接本来就是独立队列）。不要在一个串行队列上并发跑多条连接，否则慢
 /// 客户端会把后面的连接一起卡住。
 enum MITMInterceptor {
-    /// 共享 4 分片上游 HTTP/2 队列池，避免每次新建 H2 上游连接分配独立 DispatchQueue。
-    private static let h2UpstreamQueues: [DispatchQueue] = (0..<4).map {
-        DispatchQueue(label: "mitm.h2.upstream.\($0)", qos: .userInitiated)
-    }
-
     struct Context {
         /// 连接目标（fake-IP 反查出的域名，或 SOCKS 请求里的域名）。
         let host: String
@@ -78,6 +73,10 @@ enum MITMInterceptor {
         var processPID: Int32? = nil
         /// 调用方解析出的连接级出口策略名；nil 表示未知，与请求级覆盖皆 nil 时跳过连接池。
         var poolEgressID: String? = nil
+        /// 客户端侧 TLS 握手信号：成功时回调一次（供运行时清零同目标的
+        /// 握手中断计数），失败时回调并带上底层错误（供按目标熔断透传）。
+        var onClientHandshakeSuccess: (@Sendable () -> Void)? = nil
+        var onClientHandshakeFailure: (@Sendable (NSError?) -> Void)? = nil
         let log: @Sendable (String) -> Void
     }
 
@@ -103,10 +102,12 @@ enum MITMInterceptor {
             }
         }
         guard let connection else {
+            context.onClientHandshakeFailure?(handshake.error)
             context.log("TLS 握手失败（目标 \(context.host):\(context.port)）："
                         + (handshake.error?.localizedDescription ?? "unknown"))
             return false
         }
+        context.onClientHandshakeSuccess?()
         // 所有权交给 MITMTLSStream：它的 deinit 负责 MITMTLSCloseConnection。
         // 这里不能再 defer 关一次——那会 double free，ASAN 直接报
         // heap-use-after-free（表现为很久之后的 malloc heap corruption）。
@@ -181,8 +182,7 @@ enum MITMInterceptor {
                         }
                         return try await Self.startH2UpstreamClient(
                             tls: tls, host: upstreamHost, port: upstreamPort,
-                            skipVerify: skipVerify,
-                            shardSeed: poolKey.hashValue, pooled: true)
+                            skipVerify: skipVerify, pooled: true)
                     }
                     log("上游 \(upstreamHost):\(upstreamPort) 协商 h2")
                     return makeShim(client, release)
@@ -205,9 +205,7 @@ enum MITMInterceptor {
             }
             let client = try await Self.startH2UpstreamClient(
                 tls: tls, host: upstreamHost, port: upstreamPort,
-                skipVerify: skipVerify,
-                shardSeed: (upstreamHost + ":\(upstreamPort)").hashValue,
-                pooled: false)
+                skipVerify: skipVerify, pooled: false)
             log("上游 \(upstreamHost):\(upstreamPort) 协商 h2（独立连接）")
             return makeShim(client) { client.close() }
         }
@@ -288,17 +286,19 @@ enum MITMInterceptor {
     /// 在同一份 TLS 字节流之上跑 HTTP2Client 并等待帧层就绪。
     private static func startH2UpstreamClient(
         tls: BoringTLSStream, host: String, port: UInt16,
-        skipVerify: Bool, shardSeed: Int, pooled: Bool
+        skipVerify: Bool, pooled: Bool
     ) async throws -> HTTP2Client {
-        let shard = Int(UInt(bitPattern: shardSeed) & 3)
-        let bridge = H2ProxyStreamTLSBridge(queue: h2UpstreamQueues[shard]) { done in
-            done(.success(tls))
-        }
+        // 桥与 HTTP2Client 共用工厂传入的客户端串行队列：bridge 的
+        // handshake/data/failure 回调与 HTTP2Client 状态机因此天然同队列。
         let client = HTTP2Client(
             host: host, port: port, sni: host,
             privateKeyDER: nil, certificateDER: nil,
             pinnedServerKeyDER: nil, skipVerify: skipVerify,
-            bridgeFactory: { _ in bridge })
+            bridgeFactory: { queue in
+                H2ProxyStreamTLSBridge(queue: queue) { done in
+                    done(.success(tls))
+                }
+            })
         if pooled {
             // onFailure 存回 client 自身，强捕获会成环使连接永不释放，须弱捕获。
             client.onFailure = { [weak client] _ in

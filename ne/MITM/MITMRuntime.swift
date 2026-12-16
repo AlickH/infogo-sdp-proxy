@@ -43,6 +43,25 @@ final class MITMRuntime: @unchecked Sendable {
     private var activeCaptureName: String?
     /// 会话启停与 `intercept` 的快照读取共用一把锁。
     private let captureLock = NSLock()
+    /// 客户端证书固定熔断状态（按目标 (host, port)）：短窗内连续握手
+    /// 中断达阈值后，该目标进入会话级临时透传名单，TTL 到期自动恢复。
+    private struct PinningKey: Hashable {
+        let host: String
+        let port: UInt16
+    }
+    private struct PinningState {
+        var failureDates: [Date] = []
+        var bypassUntil: Date?
+    }
+    private static let pinningFailureThreshold = 2
+    private static let pinningFailureWindow: TimeInterval = 300
+    private static let pinningBypassTTL: TimeInterval = 30 * 60
+    private let pinningLock = NSLock()
+    private var pinningStates: [PinningKey: PinningState] = [:]
+    /// SNI 与目标域名不一致时的记账别名（SNI 键 → 目标域名键）：握手中断按
+    /// 目标域名记账，裁决按 SNI 查询时经别名命中同一状态。只在
+    /// decideInterception 读到合法 SNI 时登记，上限与状态表同量级。
+    private var pinningAliases: [PinningKey: PinningKey] = [:]
     /// 自检/自签源站才允许跳过上游证书校验。生产路径必须是 false。
     private let skipUpstreamVerify: Bool
     /// 上游信任根（DER）；nil 用系统信任库。
@@ -390,7 +409,108 @@ final class MITMRuntime: @unchecked Sendable {
     /// 由证书签发回调使用。
     func shouldIntercept(host: String, port: UInt16) -> Bool {
         guard isActive else { return false }
+        if isPinningBypassed(host: host, port: port) { return false }
         return hostList.shouldIntercept(host: host, port: port)
+    }
+
+    private func pinningKey(host: String, port: UInt16) -> PinningKey {
+        PinningKey(host: MITMHostList.normalize(host), port: port)
+    }
+
+    /// 该目标是否在证书固定熔断的临时透传名单内（TTL 内）。
+    /// 读取时顺带清理过期条目，避免名单无限增长。
+    private func isPinningBypassed(host: String, port: UInt16) -> Bool {
+        let rawKey = pinningKey(host: host, port: port)
+        let now = Date()
+        pinningLock.lock(); defer { pinningLock.unlock() }
+        let key = pinningAliases[rawKey] ?? rawKey
+        guard var state = pinningStates[key] else { return false }
+        if let until = state.bypassUntil {
+            if now < until { return true }
+            pinningStates.removeValue(forKey: key)
+            return false
+        }
+        state.failureDates.removeAll { now.timeIntervalSince($0) > Self.pinningFailureWindow }
+        if state.failureDates.isEmpty {
+            pinningStates.removeValue(forKey: key)
+        } else {
+            pinningStates[key] = state
+        }
+        return false
+    }
+
+    /// 一次客户端侧 TLS 握手中断（服务端证书发出后对端断连/发告警）。
+    /// 短窗内连续达阈值即把目标加入会话级临时透传名单。
+    ///
+    /// 归因口径：底层错误文本带 TLS alert、connection closed 或
+    /// certificate 时按「疑似客户端启用证书固定（SSL Pinning）」记录；
+    /// 其余握手中断同样计数（熔断方向是透传，不会打断连接），仅归因
+    /// 文案不同。日志走注入的 `log` 闭包，构造点恒为显式
+    /// `Diag.log(.info, "mitm", ...)`（MergedProvider 各构造点），
+    /// 不经 inferredLevel，文案中的诊断信息不会被升格。
+    private func recordPinningHandshakeFailure(host: String, port: UInt16, error: NSError?) {
+        let now = Date()
+        let key = pinningKey(host: host, port: port)
+        let desc = error?.localizedDescription ?? "unknown"
+        let descLower = desc.lowercased()
+        let suspect = descLower.contains("alert") || descLower.contains("connection closed")
+            || descLower.contains("certificate")
+        pinningLock.lock()
+        var state = pinningStates[key] ?? PinningState()
+        if let until = state.bypassUntil, now < until {
+            pinningLock.unlock()
+            return
+        }
+        state.bypassUntil = nil
+        state.failureDates.removeAll { now.timeIntervalSince($0) > Self.pinningFailureWindow }
+        state.failureDates.append(now)
+        let count = state.failureDates.count
+        let tripped = count >= Self.pinningFailureThreshold
+        if tripped {
+            state.bypassUntil = now.addingTimeInterval(Self.pinningBypassTTL)
+            state.failureDates.removeAll()
+        }
+        pinningStates[key] = state
+        prunePinningStatesLocked(now: now)
+        pinningLock.unlock()
+
+        let target = "\(key.host):\(key.port)"
+        if tripped {
+            log(suspect
+                ? "疑似客户端启用证书固定（SSL Pinning）：\(target) 连续握手中断，后续连接在会话级名单内临时透传（30分钟）"
+                : "\(target) 客户端 TLS 握手连续中断，后续连接在会话级名单内临时透传（30分钟）")
+        } else {
+            log(suspect
+                ? "疑似客户端启用证书固定（SSL Pinning）的握手中断（第\(count)次，\(target)）：\(desc)"
+                : "客户端 TLS 握手中断（第\(count)次，\(target)）：\(desc)")
+        }
+    }
+
+    /// 登记 SNI→目标域名的记账别名（须在按 SNI 查询熔断状态前调用）。
+    private func registerPinningAlias(host: String, sni: String, port: UInt16) {
+        let hostKey = pinningKey(host: host, port: port)
+        let sniKey = pinningKey(host: sni, port: port)
+        guard sniKey != hostKey else { return }
+        pinningLock.lock(); defer { pinningLock.unlock() }
+        if pinningAliases.count > 256 { pinningAliases.removeAll() }
+        pinningAliases[sniKey] = hostKey
+    }
+
+    /// 握手成功即清零该目标的中断计数：客户端已证明可与 MITM 协商。
+    private func recordPinningHandshakeSuccess(host: String, port: UInt16) {
+        pinningLock.lock(); defer { pinningLock.unlock() }
+        let key = pinningKey(host: host, port: port)
+        pinningStates.removeValue(forKey: key)
+        pinningAliases = pinningAliases.filter { $0.value != key }
+    }
+
+    /// 调用方须持有 pinningLock。条目数超限时清理已过期/无窗内记录者。
+    private func prunePinningStatesLocked(now: Date) {
+        guard pinningStates.count > 256 else { return }
+        pinningStates = pinningStates.filter { _, state in
+            if let until = state.bypassUntil { return now < until }
+            return state.failureDates.contains { now.timeIntervalSince($0) <= Self.pinningFailureWindow }
+        }
     }
 
     /// 接管前的最终裁决。
@@ -414,6 +534,10 @@ final class MITMRuntime: @unchecked Sendable {
     func decideInterception(clientFD: Int32, host: String, port: UInt16,
                             timeout: TimeInterval = 0.5) -> Decision {
         guard isActive else { return .passthrough("MITM 未启用") }
+        // 熔断命中（目标域名口径）：peek 前直接放行，零字节消费、零等待。
+        guard !isPinningBypassed(host: host, port: port) else {
+            return .passthrough("会话级临时透传（疑似客户端启用证书固定）")
+        }
         guard let parsed = Self.peekClientHello(clientFD: clientFD, timeout: timeout) else {
             return .passthrough("未收到 ClientHello")
         }
@@ -423,13 +547,22 @@ final class MITMRuntime: @unchecked Sendable {
                 // ECH 隐藏真实 SNI，无法为未知域名签证书。
                 return .passthrough("ClientHello 带 ECH，看不到真实 SNI")
             }
-            guard let sni = hello.serverName else {
-                return .passthrough("ClientHello 没有 SNI")
+            guard let sni = swiftTLSServerNormalizeSNI(hello.serverName) else {
+                // SNI 不合法（含缺失）：必须在消费字节前透传，绝不接管后在服务端拒连。
+                return .passthrough("ClientHello SNI 缺失或不合法")
             }
+            // 目标域名与 SNI 不一致时登记记账别名，后续按 SNI 查询熔断状态
+            // 与按目标域名记账的中断计数命中同一状态。
+            registerPinningAlias(host: host, sni: sni, port: port)
             // 按 SNI 再确认一次：目标域名来自 fake-IP，SNI 才是客户端真正要
             // 访问的主机。两者不一致时以 SNI 为准，避免解密不该解密的站点。
             guard hostList.shouldIntercept(host: sni, port: port) else {
                 return .passthrough("SNI \(sni) 不在解密名单")
+            }
+            // 熔断命中（SNI 口径）：目标域名与 SNI 不一致时以此为准，
+            // 仍在消费字节前透传。
+            guard !isPinningBypassed(host: sni, port: port) else {
+                return .passthrough("会话级临时透传（疑似客户端启用证书固定）")
             }
             // 按 mitm.h2 开关决定是否接受 h2（开启时支持 h2 + http/1.1，关闭时仅支持 http/1.1）。
             let supported = hello.alpn.isEmpty
@@ -510,7 +643,13 @@ final class MITMRuntime: @unchecked Sendable {
         guard isActive, let tlsServer else { return false }
         var processInfo: HelperProcessLookup.ProcessInfo? = nil
         if let sourcePort, sourcePort > 0 {
-            processInfo = await HelperProcessLookup.lookupAsync(sourcePort: sourcePort)
+            processInfo = await HelperProcessLookup.lookupAsync(sourcePort: sourcePort, proto: 6)
+            if processInfo == nil {
+                // 突发时首次查询可能仅因在 lookupQueue 排队而超时；再等一轮，
+                // 期间原查询若已完成会写入缓存，这次直接命中。
+                processInfo = await HelperProcessLookup.lookupAsync(
+                    sourcePort: sourcePort, proto: 6, timeoutMilliseconds: 600)
+            }
         }
         let capture = captureSnapshot()
         var previewPolicy = self.capture.headerPolicy
@@ -543,6 +682,14 @@ final class MITMRuntime: @unchecked Sendable {
             processPath: processInfo?.path,
             processPID: processInfo.map { $0.pid },
             poolEgressID: poolEgressID,
+            // 记账口径为目标域名 (host, port)；SNI 口径的熔断查询在
+            // decideInterception 登记别名后命中同一状态（见 registerPinningAlias）。
+            onClientHandshakeSuccess: { [weak self] in
+                self?.recordPinningHandshakeSuccess(host: host, port: port)
+            },
+            onClientHandshakeFailure: { [weak self] error in
+                self?.recordPinningHandshakeFailure(host: host, port: port, error: error)
+            },
             log: { [log] message in log(message) })
         return await MITMInterceptor.run(clientFD: clientFD, context: context)
     }

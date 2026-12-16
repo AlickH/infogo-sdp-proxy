@@ -129,6 +129,9 @@ final class MITMTLSStream: @unchecked Sendable {
                 lock.unlock()
                 switch status {
                 case .OK:
+                    guard written > 0 else {
+                        throw MITMStreamError.tls("TLS 写返回 0 字节")
+                    }
                     offset += Int(written)
                 case .wantRead:
                     try waitFD(wantWrite: false, deadline: deadline)
@@ -136,7 +139,8 @@ final class MITMTLSStream: @unchecked Sendable {
                     try waitFD(wantWrite: true, deadline: deadline)
                 case .closed:
                     throw MITMStreamError.closed
-                default:
+                case .error:
+                    if cancelled.fired { throw MITMStreamError.cancelled }
                     throw MITMStreamError.tls(error?.localizedDescription ?? "写失败")
                 }
             }
@@ -155,15 +159,19 @@ final class MITMTLSStream: @unchecked Sendable {
             lock.unlock()
             switch status {
             case .OK:
-                guard let data, data.length > 0 else { return nil }
+                guard let data, data.length > 0 else {
+                    throw MITMStreamError.tls("TLS 读返回空数据（异常截断）")
+                }
                 return data as Data
             case .wantRead:
                 try waitFD(wantWrite: false, deadline: deadline)
             case .wantWrite:
                 try waitFD(wantWrite: true, deadline: deadline)
             case .closed:
+                // 仅在底层已确认收到 TLS close_notify 时返回 nil（正常 EOF）；
+                // 未收到 close_notify 的 TCP 异常 EOF 已由 MITMTLSReadTry 映射为 .error。
                 return nil
-            default:
+            case .error:
                 if cancelled.fired { return nil }
                 throw MITMStreamError.tls(error?.localizedDescription ?? "读失败")
             }
@@ -181,6 +189,18 @@ final class MITMTLSStream: @unchecked Sendable {
             let rc = poll(&descriptor, 1, min(remaining, 200))
             if rc > 0 {
                 if (descriptor.revents & Int16(POLLNVAL)) != 0 {
+                    throw MITMStreamError.closed
+                }
+                if (descriptor.revents & Int16(POLLERR)) != 0 {
+                    var soError: Int32 = 0
+                    var len = socklen_t(MemoryLayout<Int32>.size)
+                    _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
+                    if soError != 0 {
+                        throw MITMStreamError.tls("底层连接错误：\(String(cString: strerror(soError)))")
+                    }
+                    throw MITMStreamError.tls("底层连接错误（POLLERR）")
+                }
+                if wantWrite && (descriptor.revents & Int16(POLLHUP)) != 0 {
                     throw MITMStreamError.closed
                 }
                 return

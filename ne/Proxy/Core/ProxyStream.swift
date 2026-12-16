@@ -1,6 +1,119 @@
 import Foundation
 import Network
 
+/// `NWConnection` 的生命周期持有者。
+///
+/// 失败、超时、取消、重连替换等所有终态都收口到 `close()`：摘掉状态回调后
+/// 取消底层连接；`deinit` 兜底，避免异常分支丢弃引用时把连接留在 `CLOSE_WAIT`。
+/// `ownsConnection == false` 用于共享底层连接的包装（例如 QUIC 服务端由监听器
+/// 持有的路径）：`close()`/`deinit` 只标记本包装关闭，不清状态回调，也不 cancel
+/// 底层连接，底层连接由真正的所有者回收。
+/// 调用方的状态回调必须弱引用本对象，否则强捕获会让 `deinit` 兜底失效。
+final class ManagedNWConnection: @unchecked Sendable {
+    let raw: NWConnection
+    let ownsConnection: Bool
+    private let lock = NSLock()
+    private var closed = false
+
+    init(_ raw: NWConnection, ownsConnection: Bool = true) {
+        self.raw = raw
+        self.ownsConnection = ownsConnection
+    }
+
+    convenience init(host: NWEndpoint.Host, port: NWEndpoint.Port, using parameters: NWParameters) {
+        self.init(NWConnection(host: host, port: port, using: parameters))
+    }
+
+    convenience init(to endpoint: NWEndpoint, using parameters: NWParameters) {
+        self.init(NWConnection(to: endpoint, using: parameters))
+    }
+
+    convenience init?(from group: NWConnectionGroup) {
+        guard let raw = NWConnection(from: group) else { return nil }
+        self.init(raw)
+    }
+
+    var endpoint: NWEndpoint { raw.endpoint }
+
+    var state: NWConnection.State { raw.state }
+
+    var stateUpdateHandler: (@Sendable (NWConnection.State) -> Void)? {
+        get { raw.stateUpdateHandler }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            // close() 已摘掉回调；迟到的设置不得把回调装回已取消的连接。
+            if closed { return }
+            raw.stateUpdateHandler = newValue
+        }
+    }
+
+    var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    func start(queue: DispatchQueue) {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        guard !isClosed else { return }
+        raw.start(queue: queue)
+    }
+
+    func send(content: Data?,
+              contentContext: NWConnection.ContentContext = .defaultMessage,
+              isComplete: Bool = true,
+              completion: NWConnection.SendCompletion) {
+        lock.lock(); let isClosed = closed; lock.unlock()
+        if isClosed {
+            // 本包装已关闭：不再向底层连接转发（ownsConnection == false 时底层仍存活，
+            // 转发会把字节发到所有者已不再期望的路径上），直接以取消错误完成。
+            if case .contentProcessed(let callback) = completion {
+                callback(.posix(.ECANCELED))
+            }
+            return
+        }
+        raw.send(content: content, contentContext: contentContext,
+                 isComplete: isComplete, completion: completion)
+    }
+
+    func receive(minimumIncompleteLength: Int, maximumLength: Int,
+                 completion: @escaping (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void) {
+        lock.lock(); let isClosed = closed; lock.unlock()
+        if isClosed {
+            completion(nil, nil, true, .posix(.ECANCELED))
+            return
+        }
+        raw.receive(minimumIncompleteLength: minimumIncompleteLength,
+                    maximumLength: maximumLength, completion: completion)
+    }
+
+    func receiveMessage(completion: @escaping (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void) {
+        lock.lock(); let isClosed = closed; lock.unlock()
+        if isClosed {
+            completion(nil, nil, true, .posix(.ECANCELED))
+            return
+        }
+        raw.receiveMessage(completion: completion)
+    }
+
+    func metadata(definition: NWProtocolDefinition) -> NWProtocolMetadata? {
+        raw.metadata(definition: definition)
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        if ownsConnection { raw.stateUpdateHandler = nil }
+        lock.unlock()
+        guard ownsConnection else { return }
+        raw.cancel()
+    }
+
+    deinit { close() }
+}
+
 /// 拨号得到的字节流。
 ///
 /// 简单协议（socks5 / http / trojan）就是一条 NWConnection；多路复用协议

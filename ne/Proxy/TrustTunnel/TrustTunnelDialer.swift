@@ -40,6 +40,11 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     private var h2Active: [ObjectIdentifier: Int] = [:]
     private var healthTimer: DispatchSourceTimer?
     private let healthQueue = DispatchQueue(label: "trusttunnel.health")
+    // _udp2/_icmp 关联建立与传输包装共用实例级串行队列，不再按单次关联新建队列。
+    private let udpOpenQueue = DispatchQueue(label: "trusttunnel.udp.open")
+    private let icmpOpenQueue = DispatchQueue(label: "trusttunnel.icmp.open")
+    private let udpTransportQueue = DispatchQueue(label: "trusttunnel.udp")
+    private let icmpTransportQueue = DispatchQueue(label: "trusttunnel.icmp")
 
     private static let logPrefix = "trusttunnel"
 
@@ -263,12 +268,11 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil, udpEnabled else { return nil }
-        let openQueue = DispatchQueue(label: "trusttunnel.udp.open")
         let semaphore = DispatchSemaphore(value: 0)
         let box = StreamBox()
         openStream(host: host, port: port,
                    authority: TrustTunnelProtocol.udpMagicAddress,
-                   queue: openQueue) { result in
+                   queue: udpOpenQueue) { result in
             if case .success(let stream) = result {
                 if !box.accept(stream) {
                     // 超时后才到达的异步回调必须主动 cancel，防止泄漏流。
@@ -288,7 +292,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             return nil
         }
         return TrustTunnelUDPTransport(stream: stream,
-                                       queue: DispatchQueue(label: "trusttunnel.udp"))
+                                       queue: udpTransportQueue)
     }
 
     /// ICMP 多路复用（PROTOCOL.md §7）：CONNECT `_icmp` 流，载荷即
@@ -298,12 +302,11 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     /// 同形态）；数据面接线缺的那根线见本文件末尾的报告注记。
     func icmpTransport(queue: DispatchQueue) -> TrustTunnelICMPTransport? {
         guard configError == nil else { return nil }
-        let openQueue = DispatchQueue(label: "trusttunnel.icmp.open")
         let semaphore = DispatchSemaphore(value: 0)
         let box = StreamBox()
         openStream(host: TrustTunnelProtocol.icmpMagicAddress, port: 0,
                    authority: TrustTunnelProtocol.icmpMagicAddress,
-                   queue: openQueue) { result in
+                   queue: icmpOpenQueue) { result in
             if case .success(let stream) = result {
                 if !box.accept(stream) {
                     stream.cancel()
@@ -322,7 +325,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             return nil
         }
         return TrustTunnelICMPTransport(stream: stream,
-                                        queue: DispatchQueue(label: "trusttunnel.icmp"))
+                                        queue: icmpTransportQueue)
     }
 
     var upstreamServer: (host: String, port: UInt16)? {
@@ -352,7 +355,8 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             let c = preparedClient()
             noteH2Start(c)
             c.openConnect(authority: connectAuthority,
-                          extraHeaders: extraHeaders) { result in
+                          extraHeaders: extraHeaders,
+                          manualReceiveWindow: true) { result in
                 switch result {
                 case .failure(let error):
                     self.noteH2End(c)
@@ -363,7 +367,9 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                 case .success(let request):
                     let stream = TrustTunnelStream(
                         request: request, queue: queue,
-                        onClose: { [weak self] in self?.noteH2End(c) })
+                        onClose: { [weak self] in self?.noteH2End(c) },
+                        acknowledgeConsumed: { request.acknowledgeConsumed($0) },
+                        maxBufferedBytes: HTTP2Client.tunnelReceiveWindow)
                     stream.start { result in
                         completion(result)
                     }
@@ -435,6 +441,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                                 pinnedServerKeyDER: nil,
                                 skipVerify: skipCertVerify,
                                 allowMissingALPN: true,
+                                initialReceiveWindow: HTTP2Client.tunnelReceiveWindow,
                                 bridgeFactory: bridgeFactory)
         fresh.onFailure = { [weak self] _ in self?.dropH2(fresh) }
         return fresh
@@ -477,7 +484,10 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             let profile = clientFingerprint
             return { [weak self] queue in
                 let dialer = self
-                return H2ProxyStreamTLSBridge(queue: queue) { done in
+                let alpnBox = NegotiatedALPNBox()
+                return H2ProxyStreamTLSBridge(
+                    queue: queue, negotiatedALPN: { alpnBox.get() }
+                ) { done in
                     guard let dialer else {
                         done(.failure(DialerError.transport(
                             "trusttunnel dialer 已释放")))
@@ -512,6 +522,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                                 return
                             }
                             Diag.log(Self.logPrefix, "H2 CLIENT_FINGERPRINT=\(profile)")
+                            alpnBox.set(negotiated)
                             done(.success(stream))
                         }
                     }
@@ -860,6 +871,23 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
     }
 }
 
+/// 传递 Reality TLS 握手协商出的 ALPN（握手在后台队列完成，桥在完成后读取）。
+private final class NegotiatedALPNBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    func set(_ value: String?) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    func get() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+}
+
 private final class StreamBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stream: ProxyStream?
@@ -906,6 +934,8 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
     private var timeoutWorkItem: DispatchWorkItem?
     private var onClose: (() -> Void)?
     private var didClose = false
+    private let acknowledgeConsumed: ((Int) -> Void)?
+    private let maxBufferedBytes: Int?
 
     private var _onFailure: ((Error) -> Void)?
     var onFailure: ((Error) -> Void)? {
@@ -920,10 +950,14 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
     }
 
     init(request: TrustTunnelRequest, queue: DispatchQueue,
-         onClose: (() -> Void)? = nil) {
+         onClose: (() -> Void)? = nil,
+         acknowledgeConsumed: ((Int) -> Void)? = nil,
+         maxBufferedBytes: Int? = nil) {
         self.request = request
         self.queue = queue
         self.onClose = onClose
+        self.acknowledgeConsumed = acknowledgeConsumed
+        self.maxBufferedBytes = maxBufferedBytes
         request.install(
             onHeaders: { [weak self] fields in self?.receiveHeaders(fields) },
             onBody: { [weak self] data in self?.receiveBody(data) },
@@ -1002,9 +1036,20 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
                 if data.count <= maxLen {
                     self.lock.unlock()
                     waiting(data, false, nil)
+                    self.acknowledgeConsumed?(data.count)
                 } else {
                     let head = Data(data.prefix(maxLen))
                     let tail = Data(data.dropFirst(maxLen))
+                    if let limit = self.maxBufferedBytes,
+                       self.buffer.count - self.bufferOffset + tail.count > limit {
+                        let error = DialerError.transport(
+                            "TrustTunnel 接收缓冲超过 \(limit) 字节上限")
+                        self.lock.unlock()
+                        // waiting 已被摘出，fail() 不会再回调它，必须在此以同一错误唤醒。
+                        waiting(nil, false, error)
+                        self.fail(error)
+                        return
+                    }
                     if self.bufferOffset == self.buffer.count {
                         self.buffer = tail
                         self.bufferOffset = 0
@@ -1013,8 +1058,16 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
                     }
                     self.lock.unlock()
                     waiting(head, false, nil)
+                    self.acknowledgeConsumed?(head.count)
                 }
             } else {
+                if let limit = self.maxBufferedBytes,
+                   self.buffer.count - self.bufferOffset + data.count > limit {
+                    self.lock.unlock()
+                    self.fail(DialerError.transport(
+                        "TrustTunnel 接收缓冲超过 \(limit) 字节上限"))
+                    return
+                }
                 if self.bufferOffset == self.buffer.count {
                     self.buffer = data
                     self.bufferOffset = 0
@@ -1056,6 +1109,9 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             self.waiting = nil
             let handler = self._onFailure
             self.lock.unlock()
+            // 本地失败（超时/拒绝响应/缓冲超限）同样取消底层流：回收 H2 流槽位
+            // 并停止对端继续发送；对端失败时底层已终态，cancel 幂等无副作用。
+            self.request.cancel()
             if let open { open(.failure(error)) }
             if let waiting { waiting(nil, false, error) }
             handler?(error)
@@ -1093,6 +1149,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             }
             lock.unlock()
             completion(chunk, false, nil)
+            acknowledgeConsumed?(chunk.count)
             return
         }
         if let failure {

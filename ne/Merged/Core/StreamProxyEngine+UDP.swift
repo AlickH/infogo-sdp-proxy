@@ -249,7 +249,7 @@ extension StreamProxyEngine {
         let localAddress = firstUDP.isIPv6
             ? "[\(firstUDP.sourceString)]:\(firstUDP.sourcePort)"
             : "\(firstUDP.sourceString):\(firstUDP.sourcePort)"
-        RequestLog.pushSourcePort(firstUDP.sourcePort)
+        RequestLog.pushSourcePort(firstUDP.sourcePort, proto: 17)
         let remoteAddress = realIP ?? destination
         let sniffedProto = ProtocolSniffer.sniff(
             payload: firstUDP.payload,
@@ -278,7 +278,7 @@ extension StreamProxyEngine {
                         init(_ handler: ((Data) -> Void)?) { self.handler = handler }
                     }
                     let box = OutboundReplyBox(outbound)
-                    HelperProcessLookup.deferRejectReply(sourcePort: firstUDP.sourcePort) {
+                    HelperProcessLookup.deferRejectReply(sourcePort: firstUDP.sourcePort, proto: 17) {
                         box.handler?(reply)
                     }
                 } else {

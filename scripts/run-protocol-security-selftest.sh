@@ -27,7 +27,6 @@ cd "$(dirname "$0")/.."
 source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/protocol-security"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -84,29 +83,18 @@ wait_for_log() { # file pattern label
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
-"$OPENSSL" version | grep -q "OpenSSL 1\.1\.1\|OpenSSL 3\." \
+"$OPENSSL" version | grep -q "OpenSSL 1\.1\.1\|OpenSSL 3\.\|OpenSSL 4\." \
     || fail "需要 OpenSSL 1.1.1+（当前：$("$OPENSSL" version)）"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
 
 # ── 编译：真实拨号器 + ShadowTLS + REALITY ──────────────────────────
 info "编译协议安全自检探针（真实拨号器 + ShadowTLS/RealityTLS）"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          "${SELFTEST_INCLUDES[@]}"
-          -I "$FW/SDPTransport.framework/Headers")
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Core/BoringTLS.mm \
-    -o "$D/obj/BoringTLS.o" || fail "BoringTLS.mm 编译失败"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
-    -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
 # JLS.swift（AnyTLSDialer 的 jls-opts 依赖）用 QUICTLSBridge 的 AES-256-GCM。
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
-    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
-    -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
-    -import-objc-header Tools/TLSCoreSelfTest/bridge.h \
+    -I ne  "${SELFTEST_INCLUDES[@]}" \
     Tools/TLSCoreSelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
@@ -137,11 +125,8 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/GRPCTransport.swift \
     ne/Proxy/HTTPProxyDialer.swift \
     ne/Merged/Core/Diag.swift \
-    "$D/obj/BoringTLS.o" "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
-    -framework Network -framework Security -framework Foundation -lc++ \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -o "$BIN" || fail "协议安全自检探针编译失败"
+    -framework Network -framework Security -framework Foundation  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$BIN" || fail "协议安全自检探针编译失败"
 
 # ── 需求：真实 TCP echo / UDP echo / ShadowTLS 掩蔽站点 / REALITY fallback dest ──
 info "启动本机服务（TCP echo / UDP echo / TLS 掩蔽站点）"

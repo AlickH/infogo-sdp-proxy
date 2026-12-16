@@ -175,9 +175,9 @@ final class DoTChannel: @unchecked Sendable {
     private let callbackQueue = DispatchQueue(label: "dns.dot.channel", qos: .utility)
 
     /// 已 ready、可发送的连接。
-    private var connection: NWConnection?
+    private var connection: ManagedNWConnection?
     /// 正在握手的连接；与 `dialing` 成对出现。
-    private var dialConn: NWConnection?
+    private var dialConn: ManagedNWConnection?
     private var dialing = false
     private var dialTimer: DispatchWorkItem?
     /// 还在等握手的查询。握手成功后全部发出。
@@ -219,7 +219,7 @@ final class DoTChannel: @unchecked Sendable {
 
     /// 调用方等超时后把自己的 waiter 摘掉：既不留悬挂回调，也不占本地 ID。
     func abandon(_ query: DoTQuery) {
-        var cancelDial: NWConnection?
+        var cancelDial: ManagedNWConnection?
         lock.lock()
         if let idx = dialWaiters.firstIndex(where: { $0 === query }) {
             dialWaiters.remove(at: idx)
@@ -239,12 +239,12 @@ final class DoTChannel: @unchecked Sendable {
             dialTimer = nil
         }
         lock.unlock()
-        cancelDial?.cancel()
+        cancelDial?.close()
     }
 
     // MARK: - 发送
 
-    private func send(_ query: DoTQuery, on conn: NWConnection) {
+    private func send(_ query: DoTQuery, on conn: ManagedNWConnection) {
         lock.lock()
         guard connection === conn else {
             lock.unlock()
@@ -291,7 +291,7 @@ final class DoTChannel: @unchecked Sendable {
 
     // MARK: - 收包
 
-    private func startReceiving(_ conn: NWConnection) {
+    private func startReceiving(_ conn: ManagedNWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65535) {
             [weak self] data, _, isComplete, error in
             guard let self else { return }
@@ -399,24 +399,26 @@ final class DoTChannel: @unchecked Sendable {
             finishDialWaiters(reason: "无法创建 TLS 参数")
             return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(endpoint.host),
-                                port: NWEndpoint.Port(rawValue: endpoint.port) ?? 853,
-                                using: params)
+        let conn = ManagedNWConnection(host: NWEndpoint.Host(endpoint.host),
+                                       port: NWEndpoint.Port(rawValue: endpoint.port) ?? 853,
+                                       using: params)
         lock.lock()
         guard dialing, connection == nil else {
             lock.unlock()
-            conn.cancel()
+            conn.close()
             return
         }
         dialConn = conn
-        let timer = DispatchWorkItem { [weak self] in
-            self?.handleDialFailure(conn, reason: "握手超时 \(Int(self?.dialTimeout ?? 0))s")
+        let timer = DispatchWorkItem { [weak self, weak conn] in
+            guard let self, let conn else { return }
+            self.handleDialFailure(conn, reason: "握手超时 \(Int(self.dialTimeout))s")
         }
         dialTimer = timer
         lock.unlock()
 
-        conn.stateUpdateHandler = { [weak self] state in
-            self?.handleDialState(conn, state: state)
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
+            self.handleDialState(conn, state: state)
         }
         conn.start(queue: callbackQueue)
         DispatchQueue.global(qos: .utility).asyncAfter(
@@ -446,13 +448,13 @@ final class DoTChannel: @unchecked Sendable {
         return params
     }
 
-    private func handleDialState(_ conn: NWConnection, state: NWConnection.State) {
+    private func handleDialState(_ conn: ManagedNWConnection, state: NWConnection.State) {
         switch state {
         case .ready:
             lock.lock()
             guard dialConn === conn else {
                 lock.unlock()
-                conn.cancel()
+                conn.close()
                 return
             }
             dialConn = nil
@@ -492,7 +494,7 @@ final class DoTChannel: @unchecked Sendable {
         }
     }
 
-    private func handleDialFailure(_ conn: NWConnection, reason: String) {
+    private func handleDialFailure(_ conn: ManagedNWConnection, reason: String) {
         lock.lock()
         guard dialConn === conn else { lock.unlock(); return }
         dialConn = nil
@@ -503,7 +505,7 @@ final class DoTChannel: @unchecked Sendable {
         dialWaiters.removeAll()
         lock.unlock()
 
-        conn.cancel()
+        conn.close()
         Diag.log("dns", "DoT 握手失败 \(endpoint.label)：\(reason)（\(waiters.count) 个查询失败）")
         for query in waiters { query.finish(nil) }
     }
@@ -524,7 +526,7 @@ final class DoTChannel: @unchecked Sendable {
 
     // MARK: - 断开 / 重连
 
-    private func failConnection(_ conn: NWConnection, reason: String) {
+    private func failConnection(_ conn: ManagedNWConnection, reason: String) {
         lock.lock()
         guard connection === conn else { lock.unlock(); return }
         let served = servedQueries
@@ -538,7 +540,7 @@ final class DoTChannel: @unchecked Sendable {
         cancelIdleLocked()
         lock.unlock()
 
-        conn.cancel()
+        conn.close()
         Diag.log("dns", "DoT 连接断开 \(endpoint.label)：\(reason)（在途 \(inFlight.count)）")
 
         var retry: [DoTQuery] = []
@@ -592,7 +594,7 @@ final class DoTChannel: @unchecked Sendable {
         idleTimer = nil
         lock.unlock()
         Diag.log("dns", "DoT 空闲 \(Int(idleTimeout))s，关闭连接 \(endpoint.label)")
-        conn.cancel()
+        conn.close()
     }
 
     func closeAll() {
@@ -614,8 +616,8 @@ final class DoTChannel: @unchecked Sendable {
         cancelIdleLocked()
         lock.unlock()
 
-        conn?.cancel()
-        pendingDial?.cancel()
+        conn?.close()
+        pendingDial?.close()
         for q in waiters { q.finish(nil) }
         for q in active { q.finish(nil) }
     }

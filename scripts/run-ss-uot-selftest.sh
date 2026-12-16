@@ -300,7 +300,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED -D RESTLS_JLS
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift \
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
     Tools/ShadowsocksUOTSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \

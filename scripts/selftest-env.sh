@@ -35,10 +35,17 @@ for _dir in "$ROOT"/Vendor/*/; do
 done
 unset _dir
 
-# 第三方静态库 / framework 位置
-export SELFTEST_TRANSPORT_FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64"
-export SELFTEST_TSBRIDGE_FW="$ROOT/Vendor/Tsbridge.xcframework/macos-arm64_x86_64"
-export SELFTEST_LIBSSH2="$ROOT/Vendor/libssh2"
+# 纯 Swift TLS 核心及各桥接替代源码（原 SDPTransport / BoringSSL .mm 桥已全部纯 Swift 化）
+SELFTEST_SWIFTTLS_SOURCES=(ne/Proxy/SwiftTLS/*.swift)
+SELFTEST_BORINGTLS_SOURCES=(ne/Proxy/Core/BoringTLS.swift)
+SELFTEST_QUICTLS_SOURCES=(ne/Proxy/SwiftQUIC/QUICTLSBridge.swift)
+SELFTEST_REALITYTLS_SOURCES=(
+    ne/Proxy/Reality/RealityTLSFingerprints.swift
+    ne/Proxy/Reality/RealityTLSHandshake.swift
+    ne/Proxy/Reality/RealityTLSStream.swift
+)
+SELFTEST_MITMTLS_SOURCES=(ne/MITM/MITMTLSServer.swift)
+SELFTEST_OPENVPNTLS_SOURCES=(ne/Merged/OpenVPNTLS.swift)
 
 # 「全部协议实现」的源文件清单。少数自检（ProxyProbe / RelayBench /
 # NativeProbeSelfTest）要链接整个协议层，与 NE target 的范围一致。
@@ -54,19 +61,20 @@ PROXY_SOURCES="${SELFTEST_PROXY_SOURCES[*]}"
 
 # NE target 的**非协议层**源码（project.yml 里逐个列出的那些）。
 #
-# 全量脚本原先各自手写这份清单，重构后一半路径失效、还漏了 Tsbridge 相关的
-# TailscaleRuntime / ZeroTierRuntime / TSBridgeRuntime——表现为 `no such module
-# 'Tsbridge'` 后面跟着一串 `cannot find type 'TunnelEngine'`。集中在这里，
-# 与 project.yml 的 SDPNE target 保持一致。
+# 全量脚本原先各自手写这份清单，重构后一半路径失效。集中在这里，
+# 与 project.yml 的 FlameNE target 保持一致；TailscaleRuntime 协议实现
+# NativeTSRuntime 已在 PROXY_SOURCES 内，不再单列旧 TSBridgeRuntime。
 SELFTEST_NE_SOURCES=(
-    Tools/TSBridgeRuntime.swift
+    # Tools/TSBridgeRuntime.swift 不再纳入：其 Tsbridge 模块已随迁移删除，
+    # 官方清单中由 ne/Proxy/Tailscale/Native/NativeTSRuntime.swift 实现同一协议。
     # 整个 Merged（NE target 也是整目录纳入）。不能只挑几个：协议层的
     # Core/ProviderRefresher.swift 引用 MergedProvider，而后者又牵出规则引擎、
     # 包分发等一整片。
+    ne/Merged/OpenVPNTLS.swift
     ne/Merged/*/*.swift
     # SpotierCore 整个模块（NE target 也是整目录纳入）：EasyTier 引擎
     # 依赖 ETWireEngine / MeshEngineConfiguration，只给 ETKCP.swift 不够。
-    Vendor/SpotierCore/*/*.swift
+    ne/Proxy/EasyTier/*/*.swift
     Packages/FlameShared/Sources/FlameShared/NativeProxyTypes.swift
     # PacketDispatcher 的 buildSettings 用 TakeoverMode（App/NE 共用定义）。
     Packages/FlameShared/Sources/FlameShared/TakeoverMode.swift

@@ -7,7 +7,8 @@ final class PhysicalPath: @unchecked Sendable {
     static let shared = PhysicalPath()
     var interface: NWInterface? { nil }
     var defaultIPv4Gateway: String? { nil }
-    static func bind(_ fd: Int32) {}
+    @discardableResult
+    static func bind(_ fd: Int32, family: Int32 = AF_INET) -> Bool { false }
 }
 
 @main

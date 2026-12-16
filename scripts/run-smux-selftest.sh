@@ -59,8 +59,7 @@ EOF
 fi
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 command -v openssl >/dev/null 2>&1 || fail "缺少 openssl"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 
 PIDS=()
 cleanup() {
@@ -225,7 +224,6 @@ wait_log "$WORK/singbox.log" "sing-box started" || {
 echo "    sing-box: $("$SING_BOX_BIN" version 2>&1 | head -1)"
 
 echo "==> 编译客户端自检程序（与 App 同一份源码）"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
 cat > "$WORK/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -257,13 +255,8 @@ enum SSRandom {
     }
 }
 EOF
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$WORK/RealityTLS.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$WORK/QUICTLSBridge.o"
 swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}"  \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
@@ -274,10 +267,10 @@ swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Reality/RealityVision.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/GRPCTransport.swift \
     ne/Merged/Net/UDPFlow.swift \
-    "$WORK/ProbeStub.swift" "$WORK/RealityTLS.o" "$WORK/QUICTLSBridge.o" \
+    "$WORK/ProbeStub.swift"   \
     Tools/SingMuxSelfTest/main.swift \
-    -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
-    -framework Network -framework Security -lc++ -o "$WORK/singmux-selftest"
+    -F "$(dirname "$FW")"  -framework Foundation \
+    -framework Network -framework Security  ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$WORK/singmux-selftest"
 PROBE="$WORK/singmux-selftest"
 
 SMUX="smux.enabled=true smux.protocol=smux"

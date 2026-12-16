@@ -56,6 +56,7 @@ private enum RequestDeviceResolver {
 
     static func currentSelfLANIPs() -> Set<String> {
         var set = Set(GatewayPane.detectAllLANIPv4s().map(\.ip))
+        set.formUnion(VirtualBridgeDetector.hostIPs())
         let gwIP = HelperGatewayStore.shared.gatewayStatus.lanIP
         if !gwIP.isEmpty { set.insert(gwIP) }
         return set
@@ -89,40 +90,51 @@ private enum RequestDeviceResolver {
         return name == "FlameNE" || name == "FlameHelper" || path.contains("FlameNE.appex")
     }
 
+    /// 条目活动窗口 [firstSeen, lastSeen] 与请求起止时间是否重叠。
+    /// 周期扫描会持续刷新 lastSeen，已结束的短事务（底层连接仍存活时）不能只看 lastSeen，
+    /// 否则会被误判为端口复用；firstSeen 在换 PID 时重置，能识别真正的复用。
+    static func isWindowValid(_ app: AppAttribution, row: RequestRow) -> Bool {
+        if let first = app.firstSeen ?? app.lastSeen {
+            if row.endedAt > 0, Double(first) > row.endedAt + 5 { return false }
+        }
+        if let last = app.lastSeen, Double(last) < row.startedAt - 10 { return false }
+        return true
+    }
+
     /// 端口映射是「当前扫描快照」，短连接端口复用后旧请求会被标成后来占用
-    /// 该端口的进程。用 helper 的 lastSeen 与请求起止时间做基本校验：
-    /// - 已结束的行：映射时间明显晚于结束时间，说明端口已被复用，不采用；
-    /// - 进行中的行：映射时间明显早于开始时间，说明还是旧记录，不采用。
+    /// 该端口的进程。用 helper 条目的活动窗口与请求起止时间做重叠校验。
     static func attribution(for row: RequestRow) -> AppAttribution? {
         if let name = row.processName, !name.isEmpty {
             let snapshot = AppAttribution(pid: row.processPid.map(Int.init),
                                           bundleID: nil,
                                           name: name,
                                           path: row.processPath,
-                                          lastSeen: nil)
+                                          lastSeen: nil,
+                                          firstSeen: nil)
             if !isRelayProcess(snapshot), !snapshot.displayName.isEmpty {
                 return snapshot
             }
         }
         guard let port = row.localPort,
-              let app = AppAttributionStore.shared.ports[port],
+              let app = AppAttributionStore.shared.lookup(port: port, proto: row.protoText),
               !isRelayProcess(app),
-              !app.displayName.isEmpty else {
+              !app.displayName.isEmpty,
+              isWindowValid(app, row: row) else {
             return nil
-        }
-        if let lastSeen = app.lastSeen {
-            let seen = Double(lastSeen)
-            if row.endedAt > 0 {
-                if seen > row.endedAt + 5 { return nil }
-            } else if seen < row.startedAt - 10 {
-                return nil
-            }
         }
         return app
     }
 
+    static func virtualMachineIP(for app: AppAttribution) -> String? {
+        guard let path = app.path, path.hasPrefix("vm://") else { return nil }
+        let ip = String(path.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ip.isEmpty ? nil : ip
+    }
+
     static func appDisplayName(for row: RequestRow) -> String? {
-        attribution(for: row)?.displayName
+        guard let app = attribution(for: row) else { return nil }
+        if virtualMachineIP(for: app) != nil { return nil }
+        return app.displayName
     }
 
     /// 请求页自己抓 favicon / 更新检查也会走隧道，这些行属于客户端自身，
@@ -135,7 +147,10 @@ private enum RequestDeviceResolver {
     }
 
     static func deviceID(for row: RequestRow, selfLANIPs: Set<String>) -> String {
-        if appDisplayName(for: row) != nil {
+        if let app = attribution(for: row) {
+            if let vmIP = virtualMachineIP(for: app) {
+                return vmIP
+            }
             return selfID
         }
         guard let ip = normalizedIP(row.localIP), !isLocalIP(ip, selfLANIPs: selfLANIPs) else {
@@ -163,7 +178,209 @@ private enum RequestDeviceResolver {
     }
 }
 
-/// 过滤状态模型（HTTP/MITM + 设备来源 + Helper 应用来源），由表格容器、工具栏菜单叶视图与底部状态栏共享。
+/// 请求页内存捕获过滤器模式（与关键字组合生效）。
+private enum RequestsCaptureFilterMode: String, CaseIterable, Identifiable, Equatable {
+    case off
+    case containsKeyword
+    case excludesKeyword
+    case pattern
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .containsKeyword: return "含关键字"
+        case .excludesKeyword: return "不含关键字"
+        case .pattern: return "模式匹配"
+        }
+    }
+
+    var placeholder: String {
+        switch self {
+        case .off: return "选择过滤器类型后输入关键字"
+        case .containsKeyword: return "输入关键字，多个用逗号分隔"
+        case .excludesKeyword: return "输入要排除的关键字，多个用逗号分隔"
+        case .pattern: return "例如：-google, *"
+        }
+    }
+}
+
+/// 请求页过滤配置（已保存值）。设置 Sheet 内编辑的是草稿副本，
+/// 只有点击保存后才写入 UserDefaults 并成为生效配置、驱动列表过滤。
+private struct RequestsCaptureFilterSettings: Equatable {
+    var hideFlameSelf: Bool = true
+    var hideApple: Bool = false
+    var hideCrashReporters: Bool = true
+    var onlyHTTPHTTPS: Bool = false
+    var hideUDP: Bool = false
+    var filterMode: RequestsCaptureFilterMode = .off
+    var filterKeyword: String = ""
+
+    static let defaults = RequestsCaptureFilterSettings()
+
+    private enum Keys {
+        static let hideFlameSelf = "flame.requests.captureFilter.hideFlameSelf"
+        static let hideApple = "flame.requests.captureFilter.hideApple"
+        static let hideCrashReporters = "flame.requests.captureFilter.hideCrashReporters"
+        static let onlyHTTPHTTPS = "flame.requests.captureFilter.onlyHTTPHTTPS"
+        static let hideUDP = "flame.requests.captureFilter.hideUDP"
+        static let filterMode = "flame.requests.captureFilter.mode"
+        static let filterKeyword = "flame.requests.captureFilter.keyword"
+    }
+
+    static func load() -> RequestsCaptureFilterSettings {
+        let ud = UserDefaults.standard
+        var s = RequestsCaptureFilterSettings()
+        if ud.object(forKey: Keys.hideFlameSelf) != nil {
+            s.hideFlameSelf = ud.bool(forKey: Keys.hideFlameSelf)
+        }
+        if ud.object(forKey: Keys.hideApple) != nil {
+            s.hideApple = ud.bool(forKey: Keys.hideApple)
+        }
+        if ud.object(forKey: Keys.hideCrashReporters) != nil {
+            s.hideCrashReporters = ud.bool(forKey: Keys.hideCrashReporters)
+        }
+        if ud.object(forKey: Keys.onlyHTTPHTTPS) != nil {
+            s.onlyHTTPHTTPS = ud.bool(forKey: Keys.onlyHTTPHTTPS)
+        }
+        if ud.object(forKey: Keys.hideUDP) != nil {
+            s.hideUDP = ud.bool(forKey: Keys.hideUDP)
+        }
+        if let rawMode = ud.string(forKey: Keys.filterMode),
+           let mode = RequestsCaptureFilterMode(rawValue: rawMode) {
+            s.filterMode = mode
+        }
+        if let kw = ud.string(forKey: Keys.filterKeyword) {
+            s.filterKeyword = kw
+        }
+        return s
+    }
+
+    func save() {
+        let ud = UserDefaults.standard
+        ud.set(hideFlameSelf, forKey: Keys.hideFlameSelf)
+        ud.set(hideApple, forKey: Keys.hideApple)
+        ud.set(hideCrashReporters, forKey: Keys.hideCrashReporters)
+        ud.set(onlyHTTPHTTPS, forKey: Keys.onlyHTTPHTTPS)
+        ud.set(hideUDP, forKey: Keys.hideUDP)
+        ud.set(filterMode.rawValue, forKey: Keys.filterMode)
+        ud.set(filterKeyword, forKey: Keys.filterKeyword)
+    }
+
+    var parsedTokens: [String] {
+        filterKeyword
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" || $0 == "\r" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    var hasActiveKeywordRule: Bool {
+        filterMode != .off && !parsedTokens.isEmpty
+    }
+
+    /// 是否有主动收窄列表的过滤开关/模式（用于工具栏图标高亮与状态栏胶囊）。
+    var hasActiveNarrowingFilter: Bool {
+        hideApple || onlyHTTPHTTPS || hideUDP || hasActiveKeywordRule
+    }
+
+    /// 是否有任意显示过滤规则在起作用（含崩溃追踪器隐藏）。
+    var hasAnyDisplayFilter: Bool {
+        hasActiveNarrowingFilter || hideCrashReporters
+    }
+
+    var isDefault: Bool {
+        self == Self.defaults
+    }
+
+    var activeSummaryParts: [String] {
+        var parts: [String] = []
+        if hideFlameSelf { parts.append("隐藏 Flame 自身") }
+        if hideApple { parts.append("隐藏 Apple") }
+        if hideCrashReporters { parts.append("隐藏崩溃追踪器") }
+        if onlyHTTPHTTPS { parts.append("仅 HTTP/HTTPS") }
+        if hideUDP { parts.append("隐藏 UDP") }
+        if hasActiveKeywordRule {
+            parts.append("\(filterMode.title)：\(filterKeyword.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        return parts
+    }
+
+    func matchesDisplayRow(_ row: RequestRow) -> Bool {
+        if hideApple, CaptureFilter.isAppleHost(row.host) {
+            return false
+        }
+        if hideCrashReporters, CaptureFilter.isCrashReporter(row.host) {
+            return false
+        }
+        if onlyHTTPHTTPS, !row.isHTTPOrHTTPSRequest {
+            return false
+        }
+        if hideUDP, row.isUDPSession {
+            return false
+        }
+        guard filterMode != .off else { return true }
+        let tokens = parsedTokens
+        guard !tokens.isEmpty else { return true }
+
+        let urlText = row.fullURL ?? row.target
+        let hostText = row.host
+        let urlLower = urlText.lowercased()
+        let hostLower = hostText.lowercased()
+
+        switch filterMode {
+        case .off:
+            return true
+        case .containsKeyword:
+            return tokens.contains { tok in
+                let needle = tok.lowercased()
+                return urlLower.contains(needle) || hostLower.contains(needle)
+            }
+        case .excludesKeyword:
+            return !tokens.contains { tok in
+                let needle = tok.lowercased()
+                return urlLower.contains(needle) || hostLower.contains(needle)
+            }
+        case .pattern:
+            var includes: [String] = []
+            var excludes: [String] = []
+            for tok in tokens {
+                if tok.hasPrefix("-") {
+                    let body = String(tok.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty { excludes.append(body) }
+                } else {
+                    includes.append(tok)
+                }
+            }
+            for pat in excludes {
+                if Self.patternMatches(pat, url: urlText, host: hostText, urlLower: urlLower, hostLower: hostLower) {
+                    return false
+                }
+            }
+            if includes.isEmpty { return true }
+            return includes.contains { pat in
+                Self.patternMatches(pat, url: urlText, host: hostText, urlLower: urlLower, hostLower: hostLower)
+            }
+        }
+    }
+
+    private static func patternMatches(
+        _ pattern: String,
+        url: String,
+        host: String,
+        urlLower: String,
+        hostLower: String
+    ) -> Bool {
+        if pattern.contains("*") || pattern.contains("?") {
+            return WildcardMatch.matches(pattern, url, caseSensitive: false)
+                || WildcardMatch.matches(pattern, host, caseSensitive: false)
+        }
+        let needle = pattern.lowercased()
+        return hostLower.contains(needle) || urlLower.contains(needle)
+    }
+}
+
+/// 过滤状态模型（HTTP/MITM + 设备来源 + Helper 应用来源 + 内存捕获过滤器），由表格容器、工具栏菜单叶视图与底部状态栏共享。
 @MainActor
 private final class RequestsFilterModel: ObservableObject {
     @Published var onlyInspectableHTTP = false
@@ -172,12 +389,19 @@ private final class RequestsFilterModel: ObservableObject {
     /// 当前应用的保存过滤器表达式（抓包页保存、请求页应用，同一判定口径）。
     @Published var appliedExpression: CaptureFilter? = nil
     @Published var appliedSavedFilterName: String? = nil
+    /// 已保存并生效的过滤配置。仅在设置 Sheet 点击保存（或状态栏胶囊一键清除）时变更，
+    /// 赋值同时落盘并触发列表按新配置重建；Sheet 草稿修改不经过这里。
+    @Published private(set) var captureFilter: RequestsCaptureFilterSettings = RequestsCaptureFilterSettings.load()
     @Published private(set) var availableDevices: [RequestDeviceOption] = [RequestDeviceResolver.selfOption]
     @Published private(set) var availableApps: [String] = []
     @Published private(set) var helperAvailable: Bool = false
 
     var hasActiveSourceFilter: Bool {
         selectedDeviceID != nil || selectedAppName != nil || appliedExpression != nil
+    }
+
+    var hasAnyActiveFilter: Bool {
+        hasActiveSourceFilter || captureFilter.hasActiveNarrowingFilter
     }
 
     var selectedDeviceOption: RequestDeviceOption? {
@@ -193,6 +417,38 @@ private final class RequestsFilterModel: ObservableObject {
         selectedAppName = nil
         appliedExpression = nil
         appliedSavedFilterName = nil
+    }
+
+    /// 保存设置 Sheet 的草稿为生效配置：先落盘再赋值，列表只在保存后按新配置过滤。
+    func applyCaptureFilter(_ settings: RequestsCaptureFilterSettings) {
+        guard settings != captureFilter else { return }
+        settings.save()
+        captureFilter = settings
+    }
+
+    /// 关闭收窄类过滤（状态栏胶囊）：保留与「隐藏 Flame 自身请求」等常规开关的状态，
+    /// 仅清掉会收窄列表的规则并立即持久化。
+    func clearCaptureFilterNarrowing() {
+        var f = captureFilter
+        f.hideApple = false
+        f.onlyHTTPHTTPS = false
+        f.hideUDP = false
+        f.filterMode = .off
+        f.filterKeyword = ""
+        applyCaptureFilter(f)
+    }
+
+    func clearAllFilters() {
+        clearSourceFilters()
+        onlyInspectableHTTP = false
+        var f = captureFilter
+        f.hideApple = false
+        f.hideCrashReporters = false
+        f.onlyHTTPHTTPS = false
+        f.hideUDP = false
+        f.filterMode = .off
+        f.filterKeyword = ""
+        applyCaptureFilter(f)
     }
 
     func updateOptions(
@@ -228,6 +484,231 @@ private final class RequestsStatusBarModel: ObservableObject {
             self.hasInspectableInCurrentScope = hasInspectableInCurrentScope
         }
         if self.isSearchActive != isSearchActive { self.isSearchActive = isSearchActive }
+    }
+}
+
+/// 工具栏「过滤」按钮叶视图：打开设置 Sheet 编辑过滤配置草稿，
+/// 点击保存后才持久化并应用到请求列表；取消丢弃草稿，列表不实时变化。
+private struct RequestsCaptureFilterToolbarLeaf: View {
+    @ObservedObject var filterModel: RequestsFilterModel
+    @State private var isPresented = false
+    @State private var draft = RequestsCaptureFilterSettings.defaults
+
+    private var isHighlighted: Bool {
+        filterModel.captureFilter.hasActiveNarrowingFilter
+    }
+
+    private var helpText: String {
+        let parts = filterModel.captureFilter.activeSummaryParts
+        return parts.isEmpty
+            ? "请求过滤设置（未启用任何过滤）"
+            : "请求过滤：\(parts.joined(separator: " · "))"
+    }
+
+    var body: some View {
+        Button {
+            draft = filterModel.captureFilter
+            isPresented = true
+        } label: {
+            Label(
+                "过滤",
+                systemImage: "slider.horizontal.3"
+            )
+            .foregroundStyle(isHighlighted ? Color.accentColor : Color.primary)
+        }
+        .help(helpText)
+        .sheet(isPresented: $isPresented) {
+            RequestsCaptureFilterSheet(filterModel: filterModel, draft: $draft)
+        }
+        .transaction { $0.animation = nil }
+    }
+}
+
+/// 过滤设置 Sheet：只编辑草稿副本。保存 → 落盘并生效；取消 → 丢弃。恢复默认只改草稿。
+private struct RequestsCaptureFilterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var filterModel: RequestsFilterModel
+    @Binding var draft: RequestsCaptureFilterSettings
+
+    private var isDirty: Bool {
+        draft != filterModel.captureFilter
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center) {
+                Text("过滤设置")
+                    .font(.headline)
+                Spacer()
+                Button("恢复默认") {
+                    draft = .defaults
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(draft.isDefault ? Color.secondary : Color.accentColor)
+                .disabled(draft.isDefault)
+            }
+
+            // 常规隐藏开关
+            VStack(alignment: .leading, spacing: 10) {
+                toggleRow(
+                    title: "隐藏 Flame 自身请求",
+                    description: "隐藏 Flame 客户端自身发起的请求（如站点图标抓取、更新检查与公网 IP 探测）。",
+                    isOn: $draft.hideFlameSelf
+                )
+
+                Divider()
+
+                toggleRow(
+                    title: "隐藏 Apple 请求",
+                    description: "隐藏所有发往 *.apple.com 和 *.icloud.com 等 Apple 域名的请求。该选项仅在列表中隐藏显示，请求依然会受规则和出站模式影响。",
+                    isOn: $draft.hideApple
+                )
+
+                Divider()
+
+                toggleRow(
+                    title: "隐藏崩溃追踪器请求",
+                    description: "隐藏常见的崩溃追踪器请求（如 Firebase、Bugsnag、Crashlytics、Sentry），避免过多请求占据列表。",
+                    isOn: $draft.hideCrashReporters
+                )
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            }
+
+            // 请求类型
+            VStack(alignment: .leading, spacing: 6) {
+                Text("请求类型")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 2)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    compactToggleRow(title: "仅 HTTP/HTTPS 请求", isOn: $draft.onlyHTTPHTTPS)
+
+                    Divider()
+
+                    compactToggleRow(title: "隐藏 UDP 会话", isOn: $draft.hideUDP)
+                }
+                .padding(10)
+                .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                }
+            }
+
+            // 捕获过滤器（关键字 / 模式匹配）
+            VStack(alignment: .leading, spacing: 6) {
+                Text("捕获过滤器")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 2)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("过滤器类型")
+                            .font(.callout)
+                        Spacer()
+                        Picker("", selection: $draft.filterMode) {
+                            ForEach(RequestsCaptureFilterMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 6) {
+                        TextField(
+                            draft.filterMode.placeholder,
+                            text: $draft.filterKeyword
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout)
+                        .disabled(draft.filterMode == .off)
+
+                        if !draft.filterKeyword.isEmpty && draft.filterMode != .off {
+                            Button {
+                                draft.filterKeyword = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("清空关键字")
+                        }
+                    }
+                    .opacity(draft.filterMode == .off ? 0.5 : 1.0)
+                }
+                .padding(10)
+                .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("• 含关键字：只显示 URL 或目标中含有指定关键字的请求。")
+                    Text("• 不含关键字：只显示 URL 或目标中不含指定关键字的请求。")
+                    Text("• 模式匹配：支持通配符 * 和 ?，使用前缀 - 排除主机名。例如设置 '-google, *' 获取除 google 外的所有请求。")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
+            }
+                }
+                .padding(14)
+        }
+        .sheetChrome(
+            confirmTitle: "保存",
+            onCancel: { dismiss() },
+            confirmDisabled: !isDirty,
+            onConfirm: {
+                filterModel.applyCaptureFilter(draft)
+                dismiss()
+            }
+        )
+        .standardSheetFrame()
+    }
+
+    private func compactToggleRow(title: String, isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center) {
+            Text(title)
+                .font(.callout)
+            Spacer(minLength: 8)
+            Toggle("", isOn: isOn)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+        }
+    }
+
+    private func toggleRow(title: String, description: String, isOn: Binding<Bool>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center) {
+                Text(title)
+                    .font(.callout)
+                Spacer(minLength: 8)
+                Toggle("", isOn: isOn)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+            Text(description)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -916,6 +1397,9 @@ struct RequestsPane: View {
                 ToolbarSpacer(.flexible)
             }
             ToolbarItem(placement: .primaryAction) {
+                RequestsCaptureFilterToolbarLeaf(filterModel: filterModel)
+            }
+            ToolbarItem(placement: .primaryAction) {
                 RequestsFilterToolbarLeaf(filterModel: filterModel)
             }
         }
@@ -1137,8 +1621,30 @@ private struct RequestsStatusBarLeaf: View {
                 .buttonStyle(.plain)
                 .help("点击取消按应用「\(appName)」筛选")
             }
+            if filterModel.captureFilter.hasActiveNarrowingFilter {
+                Button {
+                    filterModel.clearCaptureFilterNarrowing()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(captureFilterChipTitle)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.75)
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+                    .foregroundStyle(Color.orange)
+                }
+                .buttonStyle(.plain)
+                .help("点击关闭当前请求过滤条件")
+            }
             Spacer(minLength: 6)
-            Text((onlyHTTP || statusModel.isSearchActive || filterModel.hasActiveSourceFilter) ? "显示 \(statusModel.visibleCount) / 共 \(c.all) 条" : "共 \(c.all) 条")
+            Text((onlyHTTP || statusModel.isSearchActive || filterModel.hasAnyActiveFilter || statusModel.visibleCount != c.all) ? "显示 \(statusModel.visibleCount) / 共 \(c.all) 条" : "共 \(c.all) 条")
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.secondary)
@@ -1151,6 +1657,20 @@ private struct RequestsStatusBarLeaf: View {
         .overlay(alignment: .top) {
             Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
         }
+    }
+
+    private var captureFilterChipTitle: String {
+        let f = filterModel.captureFilter
+        var tags: [String] = []
+        if f.hideApple { tags.append("无 Apple") }
+        if f.onlyHTTPHTTPS { tags.append("仅 HTTP/HTTPS") }
+        if f.hideUDP { tags.append("无 UDP") }
+        if f.hasActiveKeywordRule {
+            let kw = f.filterKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            let short = kw.count > 14 ? String(kw.prefix(14)) + "…" : kw
+            tags.append("\(f.filterMode.title): \(short)")
+        }
+        return tags.joined(separator: " · ")
     }
 
     private func countText(_ label: String, _ value: Int, _ tint: Color) -> some View {
@@ -1364,6 +1884,12 @@ private struct RequestsTableContainer: View {
         .onChange(of: filterModel.selectedAppName) { _, _ in
             rebuildBuckets()
         }
+        .onChange(of: filterModel.appliedExpression) { _, _ in
+            rebuildBuckets()
+        }
+        .onChange(of: filterModel.captureFilter) { _, _ in
+            rebuildBuckets()
+        }
         .onReceive(AppAttributionStore.shared.$ports.map { !$0.isEmpty }.removeDuplicates()) { _ in
             rebuildBuckets()
         }
@@ -1537,12 +2063,12 @@ private struct RequestsTableContainer: View {
             Image(systemName: "list.bullet.rectangle")
                 .font(.system(size: 28))
                 .foregroundStyle(.tertiary)
-            if filterModel.hasActiveSourceFilter {
-                Text("当前筛选条件下没有匹配的请求")
+            if filterModel.hasAnyActiveFilter || (filterModel.captureFilter.hideCrashReporters && buckets.counts.all > 0) {
+                Text("当前筛选或过滤条件下没有匹配的请求")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 if scope != .all && !buckets.all.isEmpty {
-                    Text("其他状态中共找到 \(buckets.all.count) 条符合筛选条件的请求")
+                    Text("其他状态中共找到 \(buckets.all.count) 条符合条件的请求")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -1554,8 +2080,8 @@ private struct RequestsTableContainer: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
-                    Button("清除筛选") {
-                        filterModel.clearSourceFilters()
+                    Button("清除筛选与过滤") {
+                        filterModel.clearAllFilters()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -1605,8 +2131,11 @@ private struct RequestsTableContainer: View {
     }
 
     private func rebuildBuckets() {
+        let captureFilter = filterModel.captureFilter
         let rawSource = store.rows + store.mitmRows
-        let source = rawSource.filter { !RequestDeviceResolver.isClientOwnedRow($0) }
+        let source = captureFilter.hideFlameSelf
+            ? rawSource.filter { !RequestDeviceResolver.isClientOwnedRow($0) }
+            : rawSource
         let helperAvailable = AppAttributionStore.shared.isAvailable
         var activeCount = 0
         var inspectableCount = 0
@@ -1681,6 +2210,7 @@ private struct RequestsTableContainer: View {
         let deviceNameByID: [String: String] = Dictionary(uniqueKeysWithValues: deviceOptions.map { ($0.id, $0.name.lowercased()) })
 
         let matched = source.filter { row in
+            if !captureFilter.matchesDisplayRow(row) { return false }
             if onlyInspectableHTTP && !row.hasHTTPDetail { return false }
             let rowDevID = RequestDeviceResolver.deviceID(for: row, selfLANIPs: selfLANIPs)
             if let selectedDeviceID, rowDevID != selectedDeviceID { return false }
@@ -2908,31 +3438,42 @@ private final class RequestAppCellView: NSTableCellView {
 
     @MainActor
     private static func resolvedAttribution(for row: RequestRow) -> AppAttribution? {
-        if let port = row.localPort,
-           let live = AppAttributionStore.shared.ports[port],
-           !isRelayProcess(live),
-           !live.displayName.isEmpty {
-            return live
-        }
+        // 优先使用 NE 建连时快照的进程归属，避免临时端口被后续其他进程复用后把历史行顶错；
+        // 未命中时再按协议分桶回退到 Helper 实时表，并做时间窗校验。
         if row.processName != nil || row.processPath != nil {
             let recorded = AppAttribution(
                 pid: row.processPid.map(Int.init),
                 bundleID: nil,
                 name: row.processName,
                 path: row.processPath,
-                lastSeen: nil
+                lastSeen: nil,
+                firstSeen: nil
             )
             if !isRelayProcess(recorded), !recorded.displayName.isEmpty {
                 return recorded
             }
         }
-        return nil
+        guard let port = row.localPort,
+              let live = AppAttributionStore.shared.lookup(port: port, proto: row.protoText),
+              !isRelayProcess(live),
+              !live.displayName.isEmpty,
+              RequestDeviceResolver.isWindowValid(live, row: row) else {
+            return nil
+        }
+        return live
     }
 
     @MainActor
     func configure(row: RequestRow) {
-        // 优先匹配本机进程归属（先查 helper 实时端口表，未命中时回退 NE 建连时记录的进程信息）。
+        // 优先匹配本机进程归属（先查 NE 建连快照，未命中时回退 helper 实时端口表）。
         if let app = Self.resolvedAttribution(for: row) {
+            if let vmIP = RequestDeviceResolver.virtualMachineIP(for: app) {
+                let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: vmIP)
+                showBadge(.lanDevice(resolved.symbol))
+                label.stringValue = resolved.name
+                label.textColor = .labelColor
+                return
+            }
             if let webAppIcon = app.runningAppIcon() {
                 showIcon(webAppIcon)
             } else if let path = app.path, !path.isEmpty, path.contains(".app/") {
@@ -3219,6 +3760,8 @@ struct AppAttribution: Decodable, Equatable {
     /// helper 扫描到该端口归属的最后时间（epoch 秒）。用于判断端口是否已被
     /// 其它进程复用，避免把历史请求标成后来占用该端口的 App。
     let lastSeen: Int64?
+    /// 该 PID 首次占用该端口的时间（epoch 秒），与 lastSeen 构成活动窗口。
+    let firstSeen: Int64?
 
     private nonisolated(unsafe) static let liveNames = NSCache<NSNumber, NSString>()
     private nonisolated(unsafe) static let liveIcons = NSCache<NSNumber, NSImage>()
@@ -3289,6 +3832,22 @@ final class AppAttributionStore: ObservableObject {
     static let shared = AppAttributionStore()
 
     @Published private(set) var ports: [UInt16: AppAttribution] = [:]
+    private(set) var tcpPorts: [UInt16: AppAttribution] = [:]
+    private(set) var udpPorts: [UInt16: AppAttribution] = [:]
+
+    func lookup(port: UInt16, proto: String?) -> AppAttribution? {
+        let p = proto?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        switch p {
+        case "UDP", "QUIC", "STUN", "DNS":
+            if let hit = udpPorts[port] { return hit }
+            return udpPorts.isEmpty ? ports[port] : nil
+        case "TCP", "HTTP", "HTTPS", "TLS", "WS", "WSS", "SSH":
+            if let hit = tcpPorts[port] { return hit }
+            return tcpPorts.isEmpty ? ports[port] : nil
+        default:
+            return ports[port]
+        }
+    }
 
     private var timer: Timer?
     private var observerCount = 0
@@ -3346,13 +3905,27 @@ final class AppAttributionStore: ObservableObject {
         }
         inFlight = true
         let task = session.dataTask(with: Self.endpoint) { [weak self] data, _, _ in
-            let parsed: [UInt16: AppAttribution]? = data.flatMap { data in
+            struct ParsedMapping: Sendable {
+                let ports: [UInt16: AppAttribution]
+                let tcp: [UInt16: AppAttribution]
+                let udp: [UInt16: AppAttribution]
+            }
+            let parsed: ParsedMapping? = data.flatMap { data in
                 guard let decoded = try? Self.decoder.decode(Mapping.self, from: data) else { return nil }
-                var next: [UInt16: AppAttribution] = [:]
-                for (key, app) in decoded.ports {
-                    if let port = UInt16(key) { next[port] = app }
+                func convert(_ raw: [String: AppAttribution]?) -> [UInt16: AppAttribution] {
+                    guard let raw else { return [:] }
+                    var map: [UInt16: AppAttribution] = [:]
+                    map.reserveCapacity(raw.count)
+                    for (key, app) in raw {
+                        if let port = UInt16(key) { map[port] = app }
+                    }
+                    return map
                 }
-                return next
+                return ParsedMapping(
+                    ports: convert(decoded.ports),
+                    tcp: convert(decoded.tcp),
+                    udp: convert(decoded.udp)
+                )
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -3362,13 +3935,20 @@ final class AppAttributionStore: ObservableObject {
                     if let parsed {
                         self.consecutiveFailures = 0
                         self.ticksUntilRetry = 0
-                        if parsed != self.ports {
-                            self.ports = parsed
+                        let changed = parsed.ports != self.ports
+                            || parsed.tcp != self.tcpPorts
+                            || parsed.udp != self.udpPorts
+                        if changed {
+                            self.tcpPorts = parsed.tcp
+                            self.udpPorts = parsed.udp
+                            self.ports = parsed.ports
                         }
                     } else {
                         self.consecutiveFailures += 1
                         self.ticksUntilRetry = self.consecutiveFailures >= 2 ? 4 : 0
-                        if !self.ports.isEmpty {
+                        if !self.ports.isEmpty || !self.tcpPorts.isEmpty || !self.udpPorts.isEmpty {
+                            self.tcpPorts = [:]
+                            self.udpPorts = [:]
                             self.ports = [:]
                         }
                     }
@@ -3380,6 +3960,8 @@ final class AppAttributionStore: ObservableObject {
 
     private struct Mapping: Decodable {
         let ports: [String: AppAttribution]
+        let tcp: [String: AppAttribution]?
+        let udp: [String: AppAttribution]?
     }
 }
 
@@ -4712,6 +5294,31 @@ struct RequestRow: Identifiable, Equatable, Sendable {
             return "—"
         }
         return m.uppercased()
+    }
+
+    /// 是否为 UDP / QUIC / STUN / DNS 等基于 UDP 的会话。
+    var isUDPSession: Bool {
+        let p = protoText.uppercased()
+        return p == "UDP" || p == "QUIC" || p == "STUN" || p == "DNS"
+            || p.hasPrefix("UDP") || p.hasPrefix("QUIC")
+    }
+
+    /// 是否为 HTTP / HTTPS 请求（含明文 HTTP、MITM 事务、HTTPS/TLS 443、HTTP/2、WebSocket）。
+    var isHTTPOrHTTPSRequest: Bool {
+        if isMITM || hasHTTPDetail { return true }
+        if let m = method, !m.isEmpty { return true }
+        if let url = fullURL?.lowercased(), url.hasPrefix("http://") || url.hasPrefix("https://") {
+            return true
+        }
+        let p = protoText.uppercased()
+        if p == "HTTP" || p == "HTTPS" || p == "HTTP/2" || p == "H2" || p == "HTTP/3" || p == "H3"
+            || p == "WS" || p == "WSS" || p.hasPrefix("HTTP") {
+            return true
+        }
+        if !isUDPSession && (p == "TLS" || p == "TCP") && (port == 443 || port == 80) {
+            return true
+        }
+        return false
     }
 
     /// SSL / TLS 加密与解密状态。

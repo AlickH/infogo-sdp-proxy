@@ -13,13 +13,8 @@ set -euo pipefail
 }
 
 LABEL="com.alick.flame.helper"
-HELPER_APP="${FLAME_HELPER_APP:-/Applications/FlameHelper.app}"
-APP="${FLAME_APP:-/Applications/Flame.app}"
-if [[ -x "$HELPER_APP/Contents/Resources/FlameHelper" ]]; then
-    SRC="$HELPER_APP/Contents/Resources/FlameHelper"
-else
-    SRC="$APP/Contents/Library/Helpers/FlameHelper"
-fi
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="${FLAME_HELPER_BIN:-$SCRIPT_DIR/build/DerivedData/Build/Products/Release/FlameHelper}"
 DEST_DIR="/Library/Application Support/Flame"
 DEST="$DEST_DIR/FlameHelper"
 PLIST="/Library/LaunchDaemons/$LABEL.plist"
@@ -31,7 +26,7 @@ if [[ "${1:-install}" == "uninstall" ]]; then
     exit 0
 fi
 
-[[ -x "$SRC" ]] || { echo "找不到 $SRC，请先安装 Flame.app" >&2; exit 1; }
+[[ -x "$SRC" ]] || { echo "找不到 $SRC，请先编译 FlameHelper 或使用 FlameHelper.pkg 安装" >&2; exit 1; }
 
 launchctl bootout "system/$LABEL" 2>/dev/null || true
 i=0

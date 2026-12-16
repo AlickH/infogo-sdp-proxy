@@ -209,6 +209,8 @@ final class DialerRegistry: @unchecked Sendable {
     private var customPolicies: Set<String> = []
     /// 策略 → 节点服务器地址、类型与是否纯 UDP 传输，供测速直接握手用。
     private var servers: [String: (host: String, port: UInt16, type: String, udpOnly: Bool)] = [:]
+    /// 策略 → 协议类型（小写）。独立于 `servers` 维护，确保无显式 server/port 的节点（如 SDP）也能查询类型。
+    private var policyTypes: [String: String] = [:]
     /// 策略名（含策略组名）→ 具体节点的解析器，由 MergedProvider 注入。
     ///
     /// 组的选择随延迟/用户手动选择变化，只能在连接时解析；注册阶段展开会用
@@ -357,6 +359,7 @@ final class DialerRegistry: @unchecked Sendable {
             servers.removeValue(forKey: policy)
         }
         dialers[policy] = d
+        policyTypes[policy] = lowerType
         customPolicies.remove(policy)
         rejections.removeValue(forKey: policy)
         chainRejections.removeValue(forKey: policy)
@@ -395,6 +398,7 @@ final class DialerRegistry: @unchecked Sendable {
     func registerCustom(policy: String, dialer: ProxyDialer) {
         lock.lock()
         dialers[policy] = dialer
+        policyTypes.removeValue(forKey: policy)
         customPolicies.insert(policy)
         lock.unlock()
         Diag.log("proxy", "注册隧道流式拨号器「\(policy)」")
@@ -404,6 +408,7 @@ final class DialerRegistry: @unchecked Sendable {
         lock.lock()
         customPolicies.remove(policy)
         dialers.removeValue(forKey: policy)
+        policyTypes.removeValue(forKey: policy)
         lock.unlock()
     }
 
@@ -474,7 +479,12 @@ final class DialerRegistry: @unchecked Sendable {
     /// 参与 url-test 只会反复消耗网关连接。
     func type(of policy: String) -> String {
         lock.lock(); defer { lock.unlock() }
-        return servers[policy]?.type ?? ""
+        if let t = policyTypes[policy] { return t }
+        if let t = servers[policy]?.type { return t }
+        for (key, value) in policyTypes where key.caseInsensitiveCompare(policy) == .orderedSame {
+            return value
+        }
+        return ""
     }
 
     func dialer(for policy: String?) -> ProxyDialer? {
@@ -494,6 +504,7 @@ final class DialerRegistry: @unchecked Sendable {
         lock.lock()
         if !customPolicies.contains(policy) {
             dialers.removeValue(forKey: policy)
+            policyTypes.removeValue(forKey: policy)
         }
         servers.removeValue(forKey: policy)
         rejections.removeValue(forKey: policy)

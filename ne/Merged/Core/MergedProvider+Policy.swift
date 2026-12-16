@@ -1365,24 +1365,197 @@ extension MergedProvider {
             // 自己创建的 utun；把 utun 算进去会让路径在“网络设置已下发”
             // 后立刻变化，触发 refreshExcludesForPath -> reapplySettings
             // -> 路径再变的自激循环，表现为 WG 反复“断线”、请求变慢。
+            // availableInterfaces 已按系统路由偏好排序，过滤后不能再按字母重排。
             let physical = path.availableInterfaces.filter {
                 $0.type == .wifi || $0.type == .wiredEthernet || $0.type == .cellular
-            }.map(\.name).sorted()
-            let key = path.status == .satisfied
-                ? "up:" + physical.joined(separator: ",")
-                : "down"
-            guard key != self.lastPathKey else { return }
-            let first = self.lastPathKey.isEmpty
+            }.map(\.name)
+            let previousKey = self.lastPathKey
+            let key: String
+            if path.status == .satisfied {
+                guard let sample = Self.physicalInterfaceSignature(for: physical) else {
+                    return
+                }
+                key = "up:" + sample.signature
+                if !physical.isEmpty && !sample.primaryHasAddress {
+                    // 切网瞬间 DHCP 可能尚未落定，首选接口暂时只有链路本地地址：
+                    // 1.5s 后再采样一次，补上真实 IP，避免把纯接口名当成稳定路径。
+                    if key != previousKey {
+                        self.schedulePathResample(for: physical)
+                    }
+                } else {
+                    self.cancelPathResample()
+                }
+            } else {
+                // 路径已断开：取消尚未触发的刷新，与原先仅对 satisfied 路径刷新的语义一致。
+                self.cancelPathResample()
+                self.cancelPathRefresh()
+                key = "down"
+            }
+            guard key != previousKey else { return }
+            let first = previousKey.isEmpty
             self.lastPathKey = key
             guard !first, path.status == .satisfied else { return }
+            self.schedulePathRefresh()
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    /// 1.5s 后重采样首选物理接口的地址。与 pathUpdateHandler 同在 pathMonitorQueue 上，
+    /// lastPathKey 与 WorkItem 只在该队列读写，无需额外加锁。
+    private func resamplePath(for names: [String]) {
+        guard lifecycleLock.withLock({ !isStopped }) else { return }
+        guard lastPathKey.hasPrefix("up:") else { return }
+        guard let sample = Self.physicalInterfaceSignature(for: names) else { return }
+        let key = "up:" + sample.signature
+        guard key != lastPathKey else { return }
+        lastPathKey = key
+        // 2s 稳定窗口内已经排队的刷新继续按原定时间执行（补上 DHCP 地址即可，
+        // 不再顺延窗口）；只有首次基线等没有待执行刷新时才补排一次。
+        if pathRefreshWorkItem == nil {
+            schedulePathRefresh()
+        }
+    }
+
+    private func schedulePathResample(for names: [String]) {
+        pathResampleWorkItem?.cancel()
+        nonisolated(unsafe) weak var weakSelf = self
+        let work = DispatchWorkItem {
+            guard let self = weakSelf else { return }
+            self.pathResampleWorkItem = nil
+            self.resamplePath(for: names)
+        }
+        pathResampleWorkItem = work
+        pathMonitorQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func cancelPathResample() {
+        pathResampleWorkItem?.cancel()
+        pathResampleWorkItem = nil
+    }
+
+    private func cancelPathRefresh() {
+        pathRefreshWorkItem?.cancel()
+        pathRefreshWorkItem = nil
+    }
+
+    /// 整个 refreshExcludesForPath 纳入 2s 稳定窗口：路径在窗口内反复变化只下发一次，
+    /// 与 resetNetworkState 的 2s 去抖保持同一窗口；执行时其内部仍会自行去重。
+    private func schedulePathRefresh() {
+        pathRefreshWorkItem?.cancel()
+        nonisolated(unsafe) weak var weakSelf = self
+        let work = DispatchWorkItem {
+            guard let self = weakSelf else { return }
+            self.pathRefreshWorkItem = nil
             DispatchQueue.main.async {
                 weakSelf?.refreshExcludesForPath()
             }
         }
-        monitor.start(queue: DispatchQueue(label: "com.alick.flame.path"))
-        pathMonitor = monitor
+        pathRefreshWorkItem = work
+        pathMonitorQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
+    /// 构造物理网卡路径签名（接口名 + 首选接口的非链路本地 IP），用于检测同接口
+    /// （如 `en0`）切换 Wi-Fi / 热点但未经过 `.unsatisfied` 时的 IP 变化。
+    ///
+    /// `path.availableInterfaces` 已按系统路由偏好排序：只给第一个物理接口附带 IP，
+    /// 其余接口只保留名称，避免次级网卡拿地址时误触发全量复位。
+    /// 仅纳入调用方传入的物理接口（不含 `utun`），避免 `reapplySettings()` 自激；
+    /// 优先使用非链路本地 IPv4 地址，仅在无 IPv4 时回退到 IPv6 的 /64 网络前缀，
+    /// 避免双栈下 macOS 临时 IPv6 隐私地址轮换触发无谓复位。
+    ///
+    /// 返回 nil 表示本次 `getifaddrs` 采样失败，调用方必须跳过本次更新。
+    private static func physicalInterfaceSignature(for names: [String])
+        -> (signature: String, primaryHasAddress: Bool)? {
+        guard !names.isEmpty else { return ("", false) }
+        let primary = names[0]
+        let wanted: Set<String> = [primary]
+        var ipv4ByName: [String: Set<String>] = [:]
+        var ipv6ByName: [String: Set<String>] = [:]
+
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0 else {
+            Diag.log(.warning, "merged", "路径采样失败：getifaddrs errno=\(errno)，跳过本次路径更新")
+            return nil
+        }
+        guard let first = ifaddr else {
+            Diag.log(.warning, "merged", "路径采样失败：getifaddrs 未返回接口，跳过本次路径更新")
+            return nil
+        }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let ifa = cur.pointee
+            let name = String(cString: ifa.ifa_name)
+            let flags = Int32(ifa.ifa_flags)
+            if wanted.contains(name),
+               (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING),
+               (flags & IFF_LOOPBACK) == 0,
+               let sa = ifa.ifa_addr {
+                let family = Int32(sa.pointee.sa_family)
+                if family == AF_INET || family == AF_INET6 {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let hostLen = socklen_t(sa.pointee.sa_len)
+                    if getnameinfo(sa, hostLen, &host, socklen_t(host.count),
+                                   nil, 0, NI_NUMERICHOST) == 0,
+                       let raw = host.withUnsafeBufferPointer({ buffer in
+                           buffer.baseAddress.map { String(cString: $0) }
+                       }) {
+                        if family == AF_INET {
+                            if !raw.hasPrefix("169.254.") {
+                                ipv4ByName[name, default: []].insert(raw)
+                            }
+                        } else {
+                            let addr = raw.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw
+                            if !DirectEgress.isLinkLocal(addr),
+                               let prefix = ipv6NetworkPrefix64(addr) {
+                                ipv6ByName[name, default: []].insert(prefix)
+                            }
+                        }
+                    }
+                }
+            }
+            ptr = ifa.ifa_next
+        }
+
+        var primaryHasAddress = false
+        let parts = names.map { name -> String in
+            guard name == primary else { return name }
+            let v4 = ipv4ByName[name]?.sorted() ?? []
+            if !v4.isEmpty {
+                primaryHasAddress = true
+                return "\(name)=\(v4.joined(separator: "+"))"
+            }
+            let v6 = ipv6ByName[name]?.sorted() ?? []
+            if !v6.isEmpty {
+                primaryHasAddress = true
+                return "\(name)=\(v6.joined(separator: "+"))"
+            }
+            return name
+        }
+        return (parts.joined(separator: ","), primaryHasAddress)
+    }
+
+    /// IPv6 地址的 /64 网络前缀（前 8 字节，后 8 字节清零）；解析失败返回 nil。
+    private static func ipv6NetworkPrefix64(_ address: String) -> String? {
+        var addr = in6_addr()
+        guard address.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
+        var bytes = withUnsafeBytes(of: &addr) { Array($0) }
+        guard bytes.count == 16 else { return nil }
+        for index in 8..<16 { bytes[index] = 0 }
+        var host = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let converted = bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return inet_ntop(AF_INET6, base, &host, socklen_t(INET6_ADDRSTRLEN)) != nil
+        }
+        guard converted else { return nil }
+        return host.withUnsafeBufferPointer { buffer in
+            buffer.baseAddress.map { String(cString: $0) }
+        }
+    }
+
+    /// 仅在 `schedulePathRefresh` 的 2s 稳定窗口到期后调用；不要在路径回调里直接执行，
+    /// 否则瞬态路径抖动会反复 reapplySettings()。
     func refreshExcludesForPath() {
         guard lifecycleLock.withLock({ !isStopped }) else { return }
         guard let d = dispatcher, !engines.isEmpty else { return }
@@ -1488,6 +1661,8 @@ extension MergedProvider {
             "globalProxy": lastGlobalProxy,
             "perf": PerfMetrics.snapshot(),
             "openFDs": Diag.openFDCount(),
+            // Diag 周期采样的 FD / CLOSE_WAIT / 分协议链路健康快照；openFDs 保留给现有诊断面板。
+            "resourceHealth": Diag.resourceHealthSnapshot() ?? [:],
             "protocolErrors": ProtocolErrorMetrics.snapshot(),
             "recentFailures": RequestLog.shared.recentFailuresSnapshot(limit: 40),
         ]

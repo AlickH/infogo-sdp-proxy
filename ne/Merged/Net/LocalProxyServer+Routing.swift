@@ -316,8 +316,8 @@ extension LocalProxyServer {
         var proc: HelperProcessLookup.ProcessInfo? = nil
         if engine?.needsProcess == true, let sourcePort, sourcePort > 0 {
             proc = HelperProcessLookup.usesAsyncLookup
-                ? await HelperProcessLookup.lookupAsync(sourcePort: sourcePort)
-                : HelperProcessLookup.lookup(sourcePort: sourcePort)
+                ? await HelperProcessLookup.lookupAsync(sourcePort: sourcePort, proto: 6)
+                : HelperProcessLookup.lookup(sourcePort: sourcePort, proto: 6)
         }
 
         // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡；
@@ -447,8 +447,8 @@ extension LocalProxyServer {
                                            remoteAddress: rejectedIP ?? host,
                                            country: rejectedIP.flatMap { StreamProxyEngine.countryText(for: $0) },
                                            isLocalProxy: true)
-            if let srcPort, srcPort > 0, HelperProcessLookup.cached(sourcePort: srcPort) == nil {
-                _ = await HelperProcessLookup.lookupAsync(sourcePort: srcPort, timeoutMilliseconds: 100)
+            if let srcPort, srcPort > 0, HelperProcessLookup.cached(sourcePort: srcPort, proto: 6) == nil {
+                _ = await HelperProcessLookup.lookupAsync(sourcePort: srcPort, proto: 6, timeoutMilliseconds: 100)
             }
             throw LocalProxyError.rejected(effective)
         }

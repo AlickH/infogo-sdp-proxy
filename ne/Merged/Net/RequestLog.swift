@@ -439,8 +439,9 @@ final class RequestLog: @unchecked Sendable {
             LANGatewayClientTracker.shared.recordConnect(ip: gwIP, proto: proto)
         }
         if let localAddress, let port = Self.port(of: localAddress) {
-            Self.pushPortToHelper(port)
-            Self.snapshotProcess(id: id, sourcePort: port, allowLazyBackfill: true)
+            let ipProto = Self.ipProto(from: proto)
+            Self.pushPortToHelper(port, proto: ipProto)
+            Self.snapshotProcess(id: id, sourcePort: port, proto: ipProto, allowLazyBackfill: true)
         }
         return id
     }
@@ -530,8 +531,9 @@ final class RequestLog: @unchecked Sendable {
             LANGatewayClientTracker.shared.recordTerminal(ip: gwIP, proto: proto)
         }
         if let localAddress, let port = Self.port(of: localAddress), port > 0 {
-            Self.pushPortToHelper(port)
-            Self.snapshotProcess(id: entryID, sourcePort: port)
+            let ipProto = Self.ipProto(from: proto)
+            Self.pushPortToHelper(port, proto: ipProto)
+            Self.snapshotProcess(id: entryID, sourcePort: port, proto: ipProto, terminalBackfill: true)
         }
     }
 
@@ -799,18 +801,42 @@ final class RequestLog: @unchecked Sendable {
 
     // MARK: - 进程快照
 
+    /// 从请求协议标签推导 IP 传输层协议号（TCP=6 / UDP=17 / 未知=0）。
+    private static func ipProto(from proto: String?) -> UInt8 {
+        guard let raw = proto?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return 0
+        }
+        switch raw.uppercased() {
+        case "UDP", "QUIC", "STUN", "DNS":
+            return 17
+        case "TCP", "HTTP", "HTTPS", "TLS", "WS", "WSS", "SSH":
+            return 6
+        default:
+            return 0
+        }
+    }
+
     /// 建连时按源端口向 helper 查一次并写进 entry，界面不再用当前端口反查。
     /// helper 的 UDP 推送在 `begin` 已发出，这里只做异步读取；失败保持为空，
     /// 不阻塞数据面，也不影响后续 helper 映射回退。
-    private static func snapshotProcess(id: UUID, sourcePort: UInt16, allowLazyBackfill: Bool = false) {
+    private static func snapshotProcess(id: UUID, sourcePort: UInt16, proto: UInt8 = 0,
+                                        allowLazyBackfill: Bool = false,
+                                        terminalBackfill: Bool = false) {
         guard sourcePort > 0 else { return }
-        if let info = HelperProcessLookup.cached(sourcePort: sourcePort) {
+        if let info = HelperProcessLookup.cached(sourcePort: sourcePort, proto: proto) {
             RequestLog.shared.applyProcessInfo(id, info: info)
             return
         }
-        HelperProcessLookup.request(sourcePort: sourcePort) { info in
+        HelperProcessLookup.request(sourcePort: sourcePort, proto: proto) { info in
             if let info {
                 RequestLog.shared.applyProcessInfo(id, info: info)
+                return
+            }
+            if terminalBackfill {
+                // 被瞬间阻断/拒绝的短连接（QUIC-BLOCK / REJECT）：即便客户端已关闭 socket，
+                // Helper 内核 pktap 仍会把抓到的首包进程归属保留在表中；阶梯补查（80→400→1200ms）
+                // 覆盖重连突发时查询排队与 iptap 排空的滞后，已命中的条目零开销跳过。
+                Self.retryTerminalBackfill(id: id, sourcePort: sourcePort, proto: proto, delayMs: 80)
                 return
             }
             guard allowLazyBackfill else { return }
@@ -818,19 +844,34 @@ final class RequestLog: @unchecked Sendable {
             // 若仍未命中则在 1500ms 后做最后一次轻量补查（已命中或已写出的条目零开销跳过）。
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(350)) {
                 guard RequestLog.shared.needsProcessBackfill(id) else { return }
-                HelperProcessLookup.request(sourcePort: sourcePort) { lateInfo in
+                HelperProcessLookup.request(sourcePort: sourcePort, proto: proto) { lateInfo in
                     if let lateInfo {
                         RequestLog.shared.applyProcessInfo(id, info: lateInfo)
                         return
                     }
                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(1150)) {
                         guard RequestLog.shared.needsProcessBackfill(id) else { return }
-                        HelperProcessLookup.request(sourcePort: sourcePort) { finalInfo in
+                        HelperProcessLookup.request(sourcePort: sourcePort, proto: proto) { finalInfo in
                             guard let finalInfo else { return }
                             RequestLog.shared.applyProcessInfo(id, info: finalInfo)
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private static func retryTerminalBackfill(id: UUID, sourcePort: UInt16, proto: UInt8, delayMs: Int) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+            guard RequestLog.shared.needsProcessBackfill(id) else { return }
+            HelperProcessLookup.request(sourcePort: sourcePort, proto: proto) { lateInfo in
+                if let lateInfo {
+                    RequestLog.shared.applyProcessInfo(id, info: lateInfo)
+                    return
+                }
+                let nextDelayMs: Int? = delayMs == 80 ? 400 : (delayMs == 400 ? 1200 : nil)
+                guard let nextDelayMs else { return }
+                retryTerminalBackfill(id: id, sourcePort: sourcePort, proto: proto, delayMs: nextDelayMs)
             }
         }
     }
@@ -873,16 +914,16 @@ final class RequestLog: @unchecked Sendable {
         return mode != "off"
     }
 
-    static func pushSourcePort(_ port: UInt16) {
+    static func pushSourcePort(_ port: UInt16, proto: UInt8 = 0) {
         guard port > 0 else { return }
         pushLock.lock()
         let mode = findProcessMode
         pushLock.unlock()
         guard mode != "off" else { return }
-        pushPortToHelper(port)
+        pushPortToHelper(port, proto: proto)
     }
 
-    private static func pushPortToHelper(_ port: UInt16) {
+    private static func pushPortToHelper(_ port: UInt16, proto: UInt8 = 0) {
         pushLock.lock(); defer { pushLock.unlock() }
         if pushFD < 0 { pushFD = socket(AF_INET, SOCK_DGRAM, 0) }
         guard pushFD >= 0 else { return }
@@ -891,7 +932,14 @@ final class RequestLog: @unchecked Sendable {
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = UInt16(19518).bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let text = "\(port)"
+        let text: String
+        if proto == 6 {
+            text = "\(port):tcp"
+        } else if proto == 17 {
+            text = "\(port):udp"
+        } else {
+            text = "\(port)"
+        }
         _ = withUnsafePointer(to: &addr) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
                 sendto(pushFD, text, text.utf8.count, 0, sockaddrPointer,
@@ -1035,6 +1083,25 @@ enum HelperProcessLookup {
     }
 
     #if os(macOS)
+    /// 协议 + 端口复合缓存键（6=TCP, 17=UDP, 0=任意），避免 TCP 与 UDP 同端口互相串写。
+    private struct PortKey: Hashable, Sendable {
+        let proto: UInt8
+        let port: UInt16
+
+        init(proto: UInt8, port: UInt16) {
+            self.proto = (proto == 6 || proto == 17) ? proto : 0
+            self.port = port
+        }
+
+        var queryProto: String? {
+            switch proto {
+            case 6: return "tcp"
+            case 17: return "udp"
+            default: return nil
+            }
+        }
+    }
+
     private struct CacheEntry {
         let info: ProcessInfo
         let updatedAtNs: UInt64
@@ -1048,29 +1115,52 @@ enum HelperProcessLookup {
     }
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var cache: [UInt16: CacheEntry] = [:]
+    nonisolated(unsafe) private static var cache: [PortKey: CacheEntry] = [:]
     /// 自检注入的 helper 端口；生产为 nil，走固定 19517。
     nonisolated(unsafe) static var helperPortOverride: UInt16?
     nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
     nonisolated(unsafe) private static var consecutiveFailures: Int = 0
-    /// 异步查询队列：HTTP 拉取与 JSON 解码都放在这里，pump 线程只读缓存。
-    private static let lookupQueue = DispatchQueue(label: "com.alick.flame.process-lookup", qos: .utility)
+    /// 受控并发查询队列（上限 8 路并发）：消除连接风暴时单条冷端口查询造成的队头阻塞，
+    /// 同时限制回环 HTTP 并发连接数，避免耗尽 FD。
+    private static let lookupQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.alick.flame.process-lookup"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 8
+        return q
+    }()
+    private static let retryTimerQueue = DispatchQueue(label: "com.alick.flame.process-lookup.timer", qos: .utility)
     private typealias ProcessWaiter = @Sendable (ProcessInfo?) -> Void
-    /// 同一源端口的并发查询合并，避免连接风暴时重复拉全表。
-    nonisolated(unsafe) private static var portWaiters: [UInt16: [ProcessWaiter]] = [:]
+    /// 同一 (协议, 源端口) 的并发查询合并，避免连接风暴时重复查询。
+    nonisolated(unsafe) private static var portWaiters: [PortKey: [ProcessWaiter]] = [:]
 
-    private static let entryTTLNs: UInt64 = 5_000_000_000        // 5s 端口缓存
+    private static let entryTTLNs: UInt64 = 2_000_000_000        // 2s 端口缓存，降低临时端口复用错配窗口
     private static let shortCooldownNs: UInt64 = 500_000_000     // 连续失败 2-3 次短退避 500ms
     private static let unavailableCooldownNs: UInt64 = 5_000_000_000 // 连续失败 >=4 次退避 5s
 
     /// 同步只读缓存：pump 热路径用。未命中、缓存过期或 helper 离线都返回 nil，不做任何 IO。
-    static func cached(sourcePort: UInt16) -> ProcessInfo? {
+    static func cached(sourcePort: UInt16, proto: UInt8 = 0) -> ProcessInfo? {
         guard sourcePort > 0, RequestLog.isFindProcessEnabled else { return nil }
+        let key = PortKey(proto: proto, port: sourcePort)
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        guard let hit = cache[sourcePort], nowNs &- hit.updatedAtNs < entryTTLNs else { return nil }
-        PerfMetrics.bumpProcessCacheHit()
-        return hit.info
+        if let hit = cache[key], nowNs &- hit.updatedAtNs < entryTTLNs {
+            PerfMetrics.bumpProcessCacheHit()
+            return hit.info
+        }
+        if key.proto == 0 {
+            let tcpHit = cache[PortKey(proto: 6, port: sourcePort)].flatMap {
+                nowNs &- $0.updatedAtNs < entryTTLNs ? $0 : nil
+            }
+            let udpHit = cache[PortKey(proto: 17, port: sourcePort)].flatMap {
+                nowNs &- $0.updatedAtNs < entryTTLNs ? $0 : nil
+            }
+            if let best = [tcpHit, udpHit].compactMap({ $0 }).max(by: { $0.updatedAtNs < $1.updatedAtNs }) {
+                PerfMetrics.bumpProcessCacheHit()
+                return best.info
+            }
+        }
+        return nil
     }
 
     /// PROCESS 查询是否走异步挂起路径。默认开启；设置环境变量
@@ -1084,39 +1174,41 @@ enum HelperProcessLookup {
         return DispatchTime.now().uptimeNanoseconds >= helperUnavailableUntilNs
     }
 
-    /// 异步查询：缓存命中立即回调；未命中在 lookupQueue 上拉取，回调可在任意线程。
-    /// 同一端口的并发查询合并为一次拉取。
+    /// 异步查询：缓存命中立即回调；未命中在受控并发 lookupQueue 上拉取，回调可在任意线程。
+    /// 同一 (协议, 端口) 的并发查询合并为一次拉取。
     static func request(sourcePort: UInt16,
+                        proto: UInt8 = 0,
                         completion: @escaping @Sendable (ProcessInfo?) -> Void) {
         guard sourcePort > 0, RequestLog.isFindProcessEnabled else { completion(nil); return }
         PerfMetrics.bumpProcessRequest()
-        if let hit = cached(sourcePort: sourcePort) {
+        if let hit = cached(sourcePort: sourcePort, proto: proto) {
             completion(hit)
             return
         }
+        let key = PortKey(proto: proto, port: sourcePort)
         lock.lock()
         if DispatchTime.now().uptimeNanoseconds < helperUnavailableUntilNs {
             lock.unlock()
             completion(nil)
             return
         }
-        if portWaiters[sourcePort] != nil {
-            portWaiters[sourcePort]?.append(completion)
+        if portWaiters[key] != nil {
+            portWaiters[key]?.append(completion)
             lock.unlock()
             return
         }
-        portWaiters[sourcePort] = [completion]
+        portWaiters[key] = [completion]
         lock.unlock()
 
-        lookupQueue.async {
+        lookupQueue.addOperation {
             // 前一次拉取可能已把该端口写进缓存，先再查一次，避免重复请求。
-            if let hit = cached(sourcePort: sourcePort) {
-                finishRequest(port: sourcePort, info: hit)
+            if let hit = cached(sourcePort: sourcePort, proto: key.proto) {
+                finishRequest(key: key, info: hit)
                 return
             }
-            RequestLog.pushSourcePort(sourcePort)
-            if let info = fetchPortAndLookup(sourcePort: sourcePort) {
-                finishRequest(port: sourcePort, info: info)
+            RequestLog.pushSourcePort(sourcePort, proto: key.proto)
+            if let info = fetchPortAndLookup(sourcePort: sourcePort, proto: key.proto) {
+                finishRequest(key: key, info: info)
                 return
             }
             let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -1124,40 +1216,42 @@ enum HelperProcessLookup {
             let unavailable = nowNs < helperUnavailableUntilNs
             lock.unlock()
             guard !unavailable else {
-                finishRequest(port: sourcePort, info: nil)
+                finishRequest(key: key, info: nil)
                 return
             }
-            // 新建连接首包可能领先于 Helper 的扫描。用 asyncAfter 延后重试，
-            // 不在串行 lookupQueue 上 usleep：否则冷端口会互相队头阻塞，
-            // 等待超过 pendingProcessTimeout(120ms) 后批量回退。
-            lookupQueue.asyncAfter(deadline: .now() + .milliseconds(18)) {
-                if let hit = cached(sourcePort: sourcePort) {
-                    finishRequest(port: sourcePort, info: hit)
-                    return
-                }
-                if let info = fetchPortAndLookup(sourcePort: sourcePort) {
-                    finishRequest(port: sourcePort, info: info)
-                    return
-                }
-                // Helper 节流延迟扫描（5~10ms）叠加 netstat 耗时可能略超 18ms，
-                // 补一次短重试（+25ms）；若 Happy Eyeballs 并发触发两轮扫描（~60~75ms），
-                // 再补一次 +45ms（总计 ~88ms，仍低于 pendingProcessTimeout 120ms）。
-                lookupQueue.asyncAfter(deadline: .now() + .milliseconds(25)) {
-                    if let hit = cached(sourcePort: sourcePort) {
-                        finishRequest(port: sourcePort, info: hit)
+            // 新建连接首包可能领先于 Helper 的 pktap/扫描。用 timer + 并发队列延后重试，
+            // 避免阻塞当前工作线程。
+            retryTimerQueue.asyncAfter(deadline: .now() + .milliseconds(18)) {
+                lookupQueue.addOperation {
+                    if let hit = cached(sourcePort: sourcePort, proto: key.proto) {
+                        finishRequest(key: key, info: hit)
                         return
                     }
-                    if let info = fetchPortAndLookup(sourcePort: sourcePort) {
-                        finishRequest(port: sourcePort, info: info)
+                    if let info = fetchPortAndLookup(sourcePort: sourcePort, proto: key.proto) {
+                        finishRequest(key: key, info: info)
                         return
                     }
-                    lookupQueue.asyncAfter(deadline: .now() + .milliseconds(45)) {
-                        if let hit = cached(sourcePort: sourcePort) {
-                            finishRequest(port: sourcePort, info: hit)
-                            return
+                    retryTimerQueue.asyncAfter(deadline: .now() + .milliseconds(25)) {
+                        lookupQueue.addOperation {
+                            if let hit = cached(sourcePort: sourcePort, proto: key.proto) {
+                                finishRequest(key: key, info: hit)
+                                return
+                            }
+                            if let info = fetchPortAndLookup(sourcePort: sourcePort, proto: key.proto) {
+                                finishRequest(key: key, info: info)
+                                return
+                            }
+                            retryTimerQueue.asyncAfter(deadline: .now() + .milliseconds(45)) {
+                                lookupQueue.addOperation {
+                                    if let hit = cached(sourcePort: sourcePort, proto: key.proto) {
+                                        finishRequest(key: key, info: hit)
+                                        return
+                                    }
+                                    finishRequest(key: key,
+                                                  info: fetchPortAndLookup(sourcePort: sourcePort, proto: key.proto))
+                                }
+                            }
                         }
-                        finishRequest(port: sourcePort,
-                                      info: fetchPortAndLookup(sourcePort: sourcePort))
                     }
                 }
             }
@@ -1170,11 +1264,12 @@ enum HelperProcessLookup {
     /// 命中缓存、未启用进程归因或 Helper 离线时零延迟立即执行 `send`；
     /// 否则在拿到进程信息或超时（默认 100ms）时仅执行一次 `send`。
     static func deferRejectReply(sourcePort: UInt16?,
+                                 proto: UInt8 = 0,
                                  timeoutMs: Int = 100,
                                  send: @escaping @Sendable () -> Void) {
         guard let port = sourcePort, port > 0,
               helperAvailable,
-              cached(sourcePort: port) == nil else {
+              cached(sourcePort: port, proto: proto) == nil else {
             send()
             return
         }
@@ -1192,7 +1287,7 @@ enum HelperProcessLookup {
             }
         }
         let once = OnceBox(send)
-        request(sourcePort: port) { _ in
+        request(sourcePort: port, proto: proto) { _ in
             once.fire()
         }
         DispatchQueue.global(qos: .userInteractive).asyncAfter(
@@ -1205,9 +1300,9 @@ enum HelperProcessLookup {
     /// 异步反查并等待结果，超时返回 nil。供 MITM 拦截前取进程快照与
     /// 本地代理路由规划使用：helper 不可达时 `request` 立即回 nil，
     /// 正常命中通常在数十毫秒内返回，不阻塞数据面泵。
-    static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? {
+    static func lookupAsync(sourcePort: UInt16, proto: UInt8 = 0, timeoutMilliseconds: Int = 250) async -> ProcessInfo? {
         guard sourcePort > 0, RequestLog.isFindProcessEnabled else { return nil }
-        if let hit = cached(sourcePort: sourcePort) { return hit }
+        if let hit = cached(sourcePort: sourcePort, proto: proto) { return hit }
         let box = LookupRaceBox()
         return await withCheckedContinuation { (continuation: CheckedContinuation<ProcessInfo?, Never>) in
             box.continuation = continuation
@@ -1216,7 +1311,7 @@ enum HelperProcessLookup {
                 box.resume(with: nil)
             }
             box.setTimeoutTask(timeoutTask)
-            request(sourcePort: sourcePort) { info in
+            request(sourcePort: sourcePort, proto: proto) { info in
                 box.resume(with: info)
             }
         }
@@ -1255,23 +1350,22 @@ enum HelperProcessLookup {
         }
     }
 
-    private static func finishRequest(port: UInt16, info: ProcessInfo?) {
+    private static func finishRequest(key: PortKey, info: ProcessInfo?) {
         lock.lock()
-        let waiters = portWaiters.removeValue(forKey: port) ?? []
+        let waiters = portWaiters.removeValue(forKey: key) ?? []
         lock.unlock()
         for waiter in waiters { waiter(info) }
     }
 
-    static func lookup(sourcePort: UInt16) -> ProcessInfo? {
+    static func lookup(sourcePort: UInt16, proto: UInt8 = 0) -> ProcessInfo? {
         guard sourcePort > 0, RequestLog.isFindProcessEnabled else { return nil }
         PerfMetrics.bumpProcessRequest()
+        if let hit = cached(sourcePort: sourcePort, proto: proto) {
+            return hit
+        }
         let nowNs = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
-        if let hit = cache[sourcePort], nowNs &- hit.updatedAtNs < entryTTLNs {
-            lock.unlock()
-            return hit.info
-        }
         if nowNs < helperUnavailableUntilNs {
             lock.unlock()
             return nil
@@ -1279,12 +1373,12 @@ enum HelperProcessLookup {
         lock.unlock()
 
         // 推送源端口触发 FlameHelper 立即扫描（短连接刚建立时最关键）。
-        RequestLog.pushSourcePort(sourcePort)
+        RequestLog.pushSourcePort(sourcePort, proto: proto)
 
-        if let info = fetchPortAndLookup(sourcePort: sourcePort) {
+        if let info = fetchPortAndLookup(sourcePort: sourcePort, proto: proto) {
             return info
         }
-        // 新建连接首包可能领先于 FlameHelper 的 netstat 扫描约 10-20ms：
+        // 新建连接首包可能领先于 FlameHelper 的扫描约 10-20ms：
         // 仅在 Helper 可达时做一次短暂重试（后续包已由 flow 钉住，不再进入规则匹配）。
         let afterFirstNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
@@ -1293,14 +1387,17 @@ enum HelperProcessLookup {
         guard !unavailable else { return nil }
 
         usleep(18_000)
-        return fetchPortAndLookup(sourcePort: sourcePort)
+        return fetchPortAndLookup(sourcePort: sourcePort, proto: proto)
     }
 
-    /// 按源端口查询 Helper。只取一条记录，不再每冷端口拉 98 KiB 全表并解码。
-    private static func fetchPortAndLookup(sourcePort: UInt16) -> ProcessInfo? {
+    /// 按 (协议, 源端口) 查询 Helper。只取一条记录，不再每冷端口拉 98 KiB 全表并解码。
+    private static func fetchPortAndLookup(sourcePort: UInt16, proto: UInt8 = 0) -> ProcessInfo? {
         let startNs = DispatchTime.now().uptimeNanoseconds
         defer { PerfMetrics.recordProcessLookup(DispatchTime.now().uptimeNanoseconds &- startNs) }
-        guard let body = fetchHelperHTTP(path: "/mapping?port=\(sourcePort)") else {
+        let key = PortKey(proto: proto, port: sourcePort)
+        let queryPath = key.queryProto.map { "/mapping?port=\(sourcePort)&proto=\($0)" }
+            ?? "/mapping?port=\(sourcePort)"
+        guard let body = fetchHelperHTTP(path: queryPath) else {
             lock.lock()
             consecutiveFailures &+= 1
             let failures = consecutiveFailures
@@ -1330,7 +1427,7 @@ enum HelperProcessLookup {
         let info = ProcessInfo(pid: Int32(payload.pid ?? 0), name: payload.name, path: payload.path)
         let ts = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        cache[sourcePort] = CacheEntry(info: info, updatedAtNs: ts)
+        cache[key] = CacheEntry(info: info, updatedAtNs: ts)
         if cache.count > 4096 {
             cache = cache.filter { ts &- $0.value.updatedAtNs < entryTTLNs }
         }
@@ -1407,9 +1504,10 @@ enum HelperProcessLookup {
         return Data(response[range.upperBound...])
     }
     #else
-    static func lookup(sourcePort: UInt16) -> ProcessInfo? { nil }
-    static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? { nil }
+    static func lookup(sourcePort: UInt16, proto: UInt8 = 0) -> ProcessInfo? { nil }
+    static func lookupAsync(sourcePort: UInt16, proto: UInt8 = 0, timeoutMilliseconds: Int = 250) async -> ProcessInfo? { nil }
     static func deferRejectReply(sourcePort: UInt16?,
+                                 proto: UInt8 = 0,
                                  timeoutMs: Int = 100,
                                  send: @escaping @Sendable () -> Void) {
         send()

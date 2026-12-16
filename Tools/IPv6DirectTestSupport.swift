@@ -150,20 +150,6 @@ struct MASQUEIPRequestURI {
 
 func masqueLog(_ message: String) {}
 
-final class HTTP2TLSStream {
-    var handshakeMilliseconds: Double = 0
-    var handshakeHandler: ((Error?) -> Void)?
-    var dataHandler: ((Data) -> Void)?
-    var failureHandler: ((Error) -> Void)?
-    init(host: String, port: UInt16, sni: String?,
-         privateKeyDER: Data?, certificateDER: Data?,
-         pinnedServerKeyDER: Data?, skipVerify: Bool,
-         allowMissingALPN: Bool, queue: DispatchQueue) {}
-    func start() {}
-    func write(_ data: Data, completion: @escaping (Error?) -> Void) { completion(nil) }
-    func close() {}
-}
-
 // MARK: - StreamProxyEngine/PacketDispatcher 子集依赖的类型替身（自检不走 ICMP/劫持/QUIC 屏蔽路径）
 
 final class TrustTunnelICMPTransport {

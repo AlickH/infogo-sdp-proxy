@@ -8,7 +8,7 @@
 #   - 本机 TCP 9998、UDP 9999 由脚本自己起测试服务
 #
 # 流程：
-#   1. 编译 Tools/EasyTierWireInteropTest.swift + Vendor/SpotierCore 为 CLI
+#   1. 编译 Tools/EasyTierWireInteropTest.swift + ne/Proxy/EasyTier 为 CLI
 #   2. 起 UDP echo（9999）与 TCP echo（9998）服务
 #   3. 官方节点只监听 udp://127.0.0.1:21230，并导出 127.0.0.1/32 子网
 #   4. Swift B 用 udp:// 连官方并监听 udp://0.0.0.0:23013

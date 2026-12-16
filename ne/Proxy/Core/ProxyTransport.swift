@@ -836,7 +836,7 @@ enum ProxyTransport {
     static func connect(server: String, port: UInt16, tls: ProxyTLS?,
                         net: NetOptions = NetOptions(),
                         queue: DispatchQueue,
-                        completion: @escaping @Sendable (Result<NWConnection, Error>) -> Void) {
+                        completion: @escaping @Sendable (Result<ManagedNWConnection, Error>) -> Void) {
         var effectiveNet = net
         if effectiveNet.interfaceName.isEmpty, !defaultInterfaceName.isEmpty {
             effectiveNet.interfaceName = defaultInterfaceName
@@ -848,7 +848,7 @@ enum ProxyTransport {
                     let lock = NSLock()
                     var settled = false
                     var remaining: Int
-                    var conns: [NWConnection] = []
+                    var conns: [ManagedNWConnection] = []
                     var lastError: Error = DialerError.transport("代理并发建连失败")
                     init(total: Int) { self.remaining = total }
                 }
@@ -863,10 +863,10 @@ enum ProxyTransport {
                             let losers = won ? race.conns.filter { $0 !== conn } : []
                             race.lock.unlock()
                             if won {
-                                for c in losers { c.cancel() }
+                                for c in losers { c.close() }
                                 completion(.success(conn))
                             } else {
-                                conn.cancel()
+                                conn.close()
                             }
                         case .failure(let err):
                             race.lock.lock()
@@ -900,7 +900,7 @@ enum ProxyTransport {
     private static func connectSingle(endpointHost: String, port: UInt16, tls: ProxyTLS?,
                                       net: NetOptions,
                                       queue: DispatchQueue,
-                                      completion: @escaping @Sendable (Result<NWConnection, Error>) -> Void) {
+                                      completion: @escaping @Sendable (Result<ManagedNWConnection, Error>) -> Void) {
         let tcp = NWProtocolTCP.Options()
         // 代理协议都是小包交互，Nagle 会和延迟 ACK 一起制造 40ms 停顿
         tcp.noDelay = true
@@ -939,29 +939,41 @@ enum ProxyTransport {
            let iface = Self.defaultPhysicalInterface?() {
             params.requiredInterface = iface
         }
-        let conn = NWConnection(host: NWEndpoint.Host(endpointHost),
-                                port: NWEndpoint.Port(rawValue: port)!,
-                                using: params)
-        // 失败与成功可能先后到达（例如先 ready 后 failed）
+        let conn = ManagedNWConnection(host: NWEndpoint.Host(endpointHost),
+                                       port: NWEndpoint.Port(rawValue: port)!,
+                                       using: params)
+        // 失败与成功可能先后到达（例如先 ready 后 failed）。状态回调强持有 conn，
+        // 直到 ready 交接或终态 close() 摘掉回调打破自环；否则局部变量释放后连接会被
+        // 封装层的 deinit 提前取消。
         let once = OnceFlag()
         conn.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                if once.fire() { completion(.success(conn)) }
+                guard once.fire() else {
+                    // 完成回调已由失败/超时路径交付：迟到 ready 必须摘回调并关闭，
+                    // 否则连接被状态回调自环持有而滞留。
+                    conn.stateUpdateHandler = nil
+                    conn.close()
+                    return
+                }
+                conn.stateUpdateHandler = nil
+                completion(.success(conn))
             case .failed(let e):
+                conn.close()
                 if once.fire() { completion(.failure(DialerError.transport("TCP \(e)"))) }
             case .cancelled:
+                conn.close()
                 if once.fire() { completion(.failure(DialerError.transport("连接被取消"))) }
             case .waiting(let e):
                 // TLS 握手/证书校验失败在 Network.framework 里表现为 .waiting，
                 // 不是 .failed；继续等只会挂到超时，错误也丢了。证书问题等不到
                 // 网络恢复，明确失败（详见 Self.isFatalWaiting）。
                 if Self.isFatalWaiting(e) {
+                    conn.close()
                     if once.fire() {
                         completion(.failure(DialerError.transport(
                             Self.describeFatalWaiting(e))))
                     }
-                    conn.cancel()
                 }
             default:
                 break
@@ -1071,7 +1083,7 @@ enum ProxyTransport {
         return String(cString: buf)
     }
 
-    static func send(_ conn: NWConnection, _ data: Data,
+    static func send(_ conn: ManagedNWConnection, _ data: Data,
                      completion: @escaping (Error?) -> Void) {
         conn.send(content: data, completion: .contentProcessed { err in
             completion(err.map { DialerError.transport("\($0)") })
@@ -1079,7 +1091,7 @@ enum ProxyTransport {
     }
 
     /// 握手阶段精确读取 n 字节。只读 n 字节，不会把后续数据吞掉。
-    static func readExactly(_ conn: NWConnection, _ n: Int,
+    static func readExactly(_ conn: ManagedNWConnection, _ n: Int,
                             completion: @escaping @Sendable (Result<[UInt8], Error>) -> Void) {
         conn.receive(minimumIncompleteLength: n, maximumLength: n) { data, _, isDone, err in
             if let err {
@@ -1096,7 +1108,7 @@ enum ProxyTransport {
 
     /// 读到标记为止（HTTP 代理的响应头）。多读到的字节通过 leftover 返回，
     /// 不能丢——那可能已经是目标端发来的数据。
-    static func readUntil(_ conn: NWConnection, marker: Data, limit: Int,
+    static func readUntil(_ conn: ManagedNWConnection, marker: Data, limit: Int,
                           completion: @escaping @Sendable (Result<(Data, Data), Error>) -> Void) {
         final class BufBox: @unchecked Sendable { var buffer = Data() }
         let box = BufBox()
@@ -1134,7 +1146,7 @@ enum ProxyTransport {
 enum StreamRead {
     /// 读满 n 字节。对端在帧边界（一字节都没读到）正常关闭时返回 `.success(nil)`；
     /// 读到一半被截断则报错。
-    static func exactly(_ conn: NWConnection, _ n: Int, queue: DispatchQueue,
+    static func exactly(_ conn: ManagedNWConnection, _ n: Int, queue: DispatchQueue,
                         completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
         guard n > 0 else { completion(.success(Data())); return }
         final class BufBox: @unchecked Sendable { var buffer = Data() }
@@ -1296,7 +1308,7 @@ private final class ExactlyReader: @unchecked Sendable {
 /// 状态机失败与 receive 完成回调都在 `conn.start(queue:)` 的同一个串行队列上，
 /// 但 `send` / `finishSend` / `cancel` 来自调用方队列，所以下面的标志用锁保护。
 final class NWConnectionStream: ProxyStream, @unchecked Sendable {
-    private let conn: NWConnection
+    private let conn: ManagedNWConnection
     /// 握手时多读到的字节（HTTP 代理响应之后的早期数据）
     private var prefix: Data
     private var prefixOffset = 0
@@ -1319,7 +1331,12 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
     /// 写侧已半关闭（finishSend）。
     private var sendFinished = false
 
-    init(_ conn: NWConnection, prefix: Data = Data()) {
+    /// 兼容系统监听器/旧入口交出的裸连接：统一交给生命周期封装持有。
+    convenience init(_ conn: NWConnection, prefix: Data = Data()) {
+        self.init(ManagedNWConnection(conn), prefix: prefix)
+    }
+
+    init(_ conn: ManagedNWConnection, prefix: Data = Data()) {
         self.conn = conn
         self.prefix = prefix
         conn.stateUpdateHandler = { [weak self] state in
@@ -1448,7 +1465,7 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
     }
 
     func cancel() {
-        conn.cancel()
+        conn.close()
     }
 }
 
@@ -1850,8 +1867,8 @@ enum TLSOverStream {
 
         let lock = NSLock()
         nonisolated(unsafe) var finished = false
-        nonisolated(unsafe) var accepted: NWConnection?
-        nonisolated(unsafe) var client: NWConnection?
+        nonisolated(unsafe) var accepted: ManagedNWConnection?
+        nonisolated(unsafe) var client: ManagedNWConnection?
         let finish: @Sendable (Result<ProxyStream, Error>) -> Void = { result in
             lock.lock()
             if finished { lock.unlock(); return }
@@ -1860,8 +1877,8 @@ enum TLSOverStream {
             listener.cancel()
             switch result {
             case .failure:
-                accepted?.cancel()
-                client?.cancel()
+                accepted?.close()
+                client?.close()
                 base.cancel()
             case .success:
                 break
@@ -1870,16 +1887,17 @@ enum TLSOverStream {
         }
 
         // 回环上的这一端就是“底层流”的替身：仅接受回环来源连接。
-        listener.newConnectionHandler = { conn in
-            if case .hostPort(let h, _) = conn.endpoint {
+        listener.newConnectionHandler = { rawConn in
+            if case .hostPort(let h, _) = rawConn.endpoint {
                 let s = "\(h)"
                 if s != "127.0.0.1" && s != "::1" && !s.hasPrefix("127.0.0.1%") && !s.hasPrefix("::1%") {
-                    conn.cancel()
+                    rawConn.cancel()
                     return
                 }
             }
+            let conn = ManagedNWConnection(rawConn)
             lock.lock()
-            if accepted != nil { lock.unlock(); conn.cancel(); return }
+            if accepted != nil { lock.unlock(); conn.close(); return }
             accepted = conn
             lock.unlock()
             bridge(conn: conn, base: base, queue: queue) { error in
@@ -1918,15 +1936,21 @@ enum TLSOverStream {
                 let tcp = NWProtocolTCP.Options()
                 tcp.noDelay = true
                 let params = NWParameters(tls: tls, tcp: tcp)
-                let conn = NWConnection(host: NWEndpoint.Host("localhost"),
-                                        port: port, using: params)
+                let conn = ManagedNWConnection(host: NWEndpoint.Host("localhost"),
+                                               port: port, using: params)
                 lock.lock(); client = conn; lock.unlock()
                 conn.stateUpdateHandler = { st in
                     switch st {
                     case .ready:
+                        // 交接给 NWConnectionStream：清掉本处理器，由流自己接管失败/取消回调。
+                        conn.stateUpdateHandler = nil
                         finish(.success(NWConnectionStream(conn)))
                     case .failed(let e):
+                        conn.close()
                         finish(.failure(DialerError.transport("TLS 握手失败：\(e)")))
+                    case .cancelled:
+                        conn.close()
+                        finish(.failure(DialerError.transport("TLS 握手已取消")))
                     default:
                         break
                     }
@@ -1945,7 +1969,7 @@ enum TLSOverStream {
     }
 
     /// 回环 TCP <-> 底层 ProxyStream 双向桥。
-    private static func bridge(conn: NWConnection, base: ProxyStream,
+    private static func bridge(conn: ManagedNWConnection, base: ProxyStream,
                                queue: DispatchQueue,
                                onError: @escaping @Sendable (Error) -> Void) {
         TLSBridge(conn: conn, base: base, queue: queue, onError: onError).start()
@@ -1955,7 +1979,7 @@ enum TLSOverStream {
 
 
 private final class TLSBridge: @unchecked Sendable {
-    private let conn: NWConnection
+    private let conn: ManagedNWConnection
     private let base: ProxyStream
     private let queue: DispatchQueue
     private let onError: @Sendable (Error) -> Void
@@ -1963,7 +1987,7 @@ private final class TLSBridge: @unchecked Sendable {
     private var active = true
     private var started = false
 
-    init(conn: NWConnection, base: ProxyStream, queue: DispatchQueue,
+    init(conn: ManagedNWConnection, base: ProxyStream, queue: DispatchQueue,
          onError: @escaping @Sendable (Error) -> Void) {
         self.conn = conn
         self.base = base
@@ -2011,7 +2035,7 @@ private final class TLSBridge: @unchecked Sendable {
         if !active { lock.unlock(); return }
         active = false
         lock.unlock()
-        conn.cancel()
+        conn.close()
         base.cancel()
     }
 

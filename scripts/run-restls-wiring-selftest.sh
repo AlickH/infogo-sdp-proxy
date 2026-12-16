@@ -27,7 +27,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/restls-wiring"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -83,29 +82,15 @@ wait_for_log() { # file pattern label
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
 
 # ── 编译：生产代码 VLESS/Trojan + Restls + RealityTLS plain 模式 ────
 info "编译 Restls 接线自检探针（VLESSDialer + TrojanDialer + Restls.swift + RealityTLS.mm）"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          "${SELFTEST_INCLUDES[@]}"
-          -I "$FW/SDPTransport.framework/Headers")
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
-    -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
-    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
-cat > "$D/bridge.h" <<'BRIDGE'
-#import <Foundation/Foundation.h>
-#import "RealityTLS.h"
-#import "QUICTLSBridge.h"
-BRIDGE
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
-    -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
-    -import-objc-header "$D/bridge.h" \
+    -I ne  "${SELFTEST_INCLUDES[@]}" \
     Tools/RestlsWiringSelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
@@ -130,11 +115,8 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanDialer.swift \
     ne/Proxy/Trojan/TrojanUDPTransport.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
-    "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
-    -framework Network -framework Security -framework Foundation -lc++ \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -o "$BIN" || fail "Restls 接线自检探针编译失败"
+    -framework Network -framework Security -framework Foundation  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$BIN" || fail "Restls 接线自检探针编译失败"
 
 # ── 本机服务：TCP echo / UDP echo / 伪装 TLS 1.3 站点 ────────────────
 info "启动本机服务（TCP echo / UDP echo / Restls 伪装 TLS 站点）"

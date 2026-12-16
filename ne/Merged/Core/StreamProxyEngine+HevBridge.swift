@@ -4,125 +4,9 @@ import Network
 extension StreamProxyEngine {
     // MARK: - hev 桥接
 
-    /// 与 SDP 相同的结构：hev 的 lwIP 终结 TCP，把流以 SOCKS5 形式交出来。
+    /// 纯 Swift 用户态 TCP 栈直连入口（已替代原 hev + lwIP + SOCKS5 回环）。
     func startHevBridge() {
-        var fds: [Int32] = [0, 0]
-        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds) == 0 else {
-            Diag.log("proxy", "socketpair 失败")
-            return
-        }
-        hevFD = fds[0]
-        bridgeFD = fds[1]
-        let hevFDValue = fds[0]
-        var sz: Int32 = 4 * 1024 * 1024
-        for fd in fds {
-            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, socklen_t(MemoryLayout<Int32>.size))
-        }
-
-        // 每个流式引擎用独立端口，避免多实例冲突
-        socksPort = Self.nextPort()
-        let listening = socksPort
-        socksUser = "u" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        socksPass = "p" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-
-        #if os(macOS)
-        let defaultHevTcpBufferSize = 262_144
-        #else
-        // iOS NE 物理内存硬上限约 50 MiB：256 并发流 × 256 KiB = 64 MiB 会直接撞穿 Jetsam，
-        // iOS 下压到 64 KiB（满载 ~16 MiB）兼顾吞吐与内存红线。
-        let defaultHevTcpBufferSize = 65_536
-        #endif
-        // 本机拼接缓冲的三档 A/B（P1-4）不需要重新编译：FLAME_HEV_TCP_BUFFER 覆盖。
-        let hevTcpBufferSize = Foundation.ProcessInfo.processInfo
-            .environment["FLAME_HEV_TCP_BUFFER"]
-            .flatMap(Int.init)
-            .map { max(4_096, min($0, 4 * 1024 * 1024)) }
-            ?? defaultHevTcpBufferSize
-        let yaml = """
-        tunnel:
-          name: utun0
-          mtu: \(mtu)
-          ipv4: 198.19.0.1
-          ipv6: 'fc00::1'
-          icmp: 'off'
-        socks5:
-          port: \(listening)
-          address: 127.0.0.1
-          username: '\(socksUser)'
-          password: '\(socksPass)'
-          udp: 'udp'
-        misc:
-          log-level: warn
-          # 8KB 的 TCP buffer 在 100-300ms RTT 链路上会把单流吞吐压到
-          # 几百 Kbps；YouTube 预览图/网页并发加载会明显慢于 Surge。
-          # macOS 提到 256KB 避免 lwIP 窗口成为瓶颈；iOS 受 50MiB 限制降到 64KB。
-          tcp-buffer-size: \(hevTcpBufferSize)
-        """
-        let yamlBytes = Array(yaml.utf8)
-        running = true
-        Diag.log("proxy", "\(name) hev starting port=\(listening) mtu=\(mtu)")
-
-        let thread = Thread { [weak self] in
-            let rc = yamlBytes.withUnsafeBufferPointer { buf in
-                hev_socks5_tunnel_main_from_str(buf.baseAddress, UInt32(buf.count), hevFDValue)
-            }
-            close(hevFDValue)
-            if let self {
-                self.hevLock.lock()
-                if self.hevFD == hevFDValue { self.hevFD = -1 }
-                self.hevLock.unlock()
-                self.DiagLog("hev exited rc=\(rc)")
-            }
-        }
-        thread.name = "hev-\(name)"
-        thread.start()
-
-        // hev → OS：把解密后的包交回分派器。
-        // 使用专用串行队列 + 复用 64KiB 缓冲区：原先在 while 循环里每包 new 一个 64KiB
-        // Array（repeating: 0），64 MiB 下载要白白分配并清零 ~3 GB 堆内存！
-        let bridgeQueue = DispatchQueue(label: "com.alick.flame.hev.bridge", qos: .userInitiated)
-        let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
-        let bridgeFDValue = fds[1]
-        var batch: [Data] = []
-        batch.reserveCapacity(64)
-        let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFDValue, queue: bridgeQueue)
-        source.setEventHandler { [weak self] in
-            guard let self, self.running else { return }
-            if let batchHandler = self.outboundBatch {
-                while true {
-                    let n = recv(bridgeFDValue, recvBuf, 65536, MSG_DONTWAIT)
-                    guard n > 4 else { break }
-                    batch.append(Data(bytes: recvBuf.advanced(by: 4), count: n - 4))
-                    if batch.count >= 64 {
-                        batchHandler(batch)
-                        batch.removeAll(keepingCapacity: true)
-                    }
-                }
-                if !batch.isEmpty {
-                    batchHandler(batch)
-                    batch.removeAll(keepingCapacity: true)
-                }
-            } else {
-                while true {
-                    let n = recv(bridgeFDValue, recvBuf, 65536, MSG_DONTWAIT)
-                    guard n > 4 else { break }
-                    let pkt = Data(bytes: recvBuf.advanced(by: 4), count: n - 4)
-                    self.outbound?(pkt)
-                }
-            }
-        }
-        source.setCancelHandler {
-            recvBuf.deallocate()
-            close(bridgeFDValue)
-        }
-        source.resume()
-        bridgeSource = source
-
-        // 等 hev 的 SOCKS 端口就绪后开始接管连接
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.acceptLoop(port: listening)
-        }
+        startLwIPDirectBridge()
     }
 
     nonisolated(unsafe) static var portCursor: UInt16 = 12000
@@ -189,7 +73,8 @@ extension StreamProxyEngine {
             ? (ProxyStreamRelay.evictMostIdle(minIdleSeconds: 10) || NativeRelay.evictMostIdle(minIdleSeconds: 10))
             : (NativeRelay.evictMostIdle(minIdleSeconds: 10) || ProxyStreamRelay.evictMostIdle(minIdleSeconds: 10))
         lock.lock()
-        if evicted || activeConnections < Self.maxConcurrentStreams {
+        // 驱逐是异步释放槽位的：只有计数真正降下来才能占用，避免临时超卖
+        if activeConnections < Self.maxConcurrentStreams {
             activeConnections += 1
             if evicted { evictedTcpConnections += 1 }
             lock.unlock()
@@ -433,7 +318,7 @@ extension StreamProxyEngine {
                         sourcePort: mitmSourcePort,
                         dialUpstream: dial)
                     if !ok {
-                        Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
+                        Diag.log(.info, "mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
                     }
                 }
                 return
@@ -1114,22 +999,33 @@ extension StreamProxyEngine {
 
 private extension StreamProxyEngine {
     /// 发起方是否属于隧道外局域网（hev 与 lwip-direct 共用的 MITM 来源门控）。
-    /// 本机回环、隧道虚拟段（198.18/198.19）与 ULA 不算外部来源。
+    /// 仅本机回环（127.0.0.0/8、::1）与 TUN 虚拟段（198.18/15、fc00::/7）视为内部；
+    /// 裸 IPv6 地址按数值解析，不按冒号截断。
     static func isExternalLANSource(ip: String) -> Bool {
-        if ip.isEmpty || ip == "127.0.0.1" || ip == "::1"
-            || ip.hasPrefix("10.0.0.")
-            || ip.hasPrefix("198.18.")
-            || ip.hasPrefix("198.19.")
-            || ip.hasPrefix("fc00:")
-            || ip.hasPrefix("fd") {
-            return false
+        let trimmed = ip.hasPrefix("[") && ip.hasSuffix("]")
+            ? String(ip.dropFirst().dropLast()) : ip
+        var v4 = in_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let b = withUnsafeBytes(of: &v4) { Array($0) }
+            if b[0] == 127 { return false }
+            if b[0] == 198 && (b[1] & 0xfe) == 18 { return false }
+            return true
+        }
+        var v6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let b = withUnsafeBytes(of: &v6) { Array($0) }
+            if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 { return false }
+            if (b[0] & 0xfe) == 0xfc { return false }
+            return true
         }
         return true
     }
 
     static func isIPLiteral(_ s: String) -> Bool {
-        var addr = in_addr()
-        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+        var v4 = in_addr()
+        if s.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return true }
+        var v6 = in6_addr()
+        return s.withCString { inet_pton(AF_INET6, $0, &v6) == 1 }
     }
 
     /// 非阻塞读首段数据，最多等 timeoutMs，够解析 ClientHello 就行。
@@ -1165,16 +1061,17 @@ private extension StreamProxyEngine {
 
     /// TLS 记录头的长度（含 5 字节头），不是握手则返回 nil。
     static func clientHelloLength(_ d: Data) -> Int? {
-        guard d.count >= 5, d[0] == 0x16 else { return nil }
-        let n = Int(d[3]) << 8 | Int(d[4])
+        let base = d.startIndex
+        guard d.count >= 5, d[base] == 0x16 else { return nil }
+        let n = Int(d[base + 3]) << 8 | Int(d[base + 4])
         return 5 + n
     }
 }
 
 
-// MARK: - P3: lwIP raw API 直连交付（零 socketpair / 零回环 SOCKS5）
+// MARK: - 纯 Swift 用户态 TCP 栈直连交付（零 socketpair / 零回环 SOCKS5）
 
-/// 基于 `lwip_bridge.c` 单线程 raw API 的 `ProxyStream` 实现。
+/// 基于 `SwiftTCPStack` 单线程协议栈的 `ProxyStream` 实现。
 final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
     let connID: UInt64
     private let bridge: LwIPDirectBridge
@@ -1240,8 +1137,8 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         if let chunk = popRecvLocked(maxLen: maxLen) {
             lock.unlock()
             let consumed = chunk.count
-            bridge.queue.async { [connID] in
-                lwip_bridge_recved(connID, UInt16(min(consumed, Int(UInt16.max))))
+            bridge.queue.async { [bridge, connID] in
+                bridge.recvedOnStackQueue(connID: connID, length: consumed)
             }
             completion(chunk, false, nil)
             return
@@ -1269,7 +1166,9 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         if idle { shutdownWriteIssued = true }
         lock.unlock()
         if idle {
-            bridge.queue.async { [connID] in lwip_bridge_shutdown_write(connID) }
+            bridge.queue.async { [bridge, connID] in
+                bridge.shutdownWriteOnStackQueue(connID: connID)
+            }
         }
     }
 
@@ -1284,22 +1183,22 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         pendingSends.removeAll()
         pendingSendHead = 0
         _onFailure = nil
-        let graceful = recvEOF && sendFinished
+        let graceful = recvEOF && sendFinished && shutdownWriteIssued && txs.isEmpty
         lock.unlock()
 
         rx?.completion(nil, true, err)
         for tx in txs { tx.completion(err) }
         bridge.removeStream(connID: connID)
-        bridge.queue.async { [connID] in
+        bridge.queue.async { [bridge, connID] in
             if graceful {
-                lwip_bridge_close(connID)
+                bridge.closeOnStackQueue(connID: connID)
             } else {
-                lwip_bridge_abort(connID)
+                bridge.abortOnStackQueue(connID: connID)
             }
         }
     }
 
-    // MARK: - lwIP 串行队列回调
+    // MARK: - 协议栈串行队列回调
 
     func handleRecvOnLwIPQueue(data: Data?, isEOF: Bool) {
         lock.lock()
@@ -1312,7 +1211,7 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
             if let chunk = popRecvLocked(maxLen: rx.maxLen) {
                 pendingReceive = nil
                 lock.unlock()
-                lwip_bridge_recved(connID, UInt16(min(chunk.count, Int(UInt16.max))))
+                bridge.recvedOnStackQueue(connID: connID, length: chunk.count)
                 rx.completion(chunk, false, nil)
                 return
             } else if recvEOF {
@@ -1368,29 +1267,23 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
                 let needShutdown = sendFinished && !shutdownWriteIssued
                 if needShutdown { shutdownWriteIssued = true }
                 lock.unlock()
-                if needShutdown { lwip_bridge_shutdown_write(connID) }
+                if needShutdown { bridge.shutdownWriteOnStackQueue(connID: connID) }
                 return
             }
             let current = pendingSends[pendingSendHead]
-            let remaining = current.data.count - current.offset
             lock.unlock()
 
-            var written: Int = 0
-            let rc: Int32 = current.data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return -1 }
-                return lwip_bridge_write(
-                    connID,
-                    base.advanced(by: current.offset).assumingMemoryBound(to: UInt8.self),
-                    remaining,
-                    &written
-                )
-            }
-            if rc < 0 {
-                handleErrOnLwIPQueue(code: rc)
+            // 直接传剩余部分的切片，避免每次部分写都复制整块数据
+            let slice: Data = current.offset == 0
+                ? current.data
+                : current.data[(current.data.startIndex + current.offset)...]
+            let written = bridge.writeOnStackQueue(connID: connID, data: slice)
+            if written < 0 {
+                handleErrOnLwIPQueue(code: Int32(written))
                 return
             }
             if written == 0 {
-                // tcp_sndbuf 已满：挂起等待 on_sent 回调再继续
+                // 发送缓冲已满：挂起等待 onSent 回调再继续
                 return
             }
             lock.lock()
@@ -1411,12 +1304,11 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
                 lock.unlock()
                 done.completion(nil)
                 if needShutdown {
-                    lwip_bridge_shutdown_write(connID)
+                    bridge.shutdownWriteOnStackQueue(connID: connID)
                     return
                 }
             } else {
-                // lwip_bridge_write 单次最多写 u16_t(65535B)，对 64KiB 块会剩余 1B；
-                // 只要本次 written > 0 就继续循环排空，直到写完或 tcp_sndbuf 满返回 written == 0。
+                // 部分写入后继续循环排空，直到写完或发送缓冲满返回 0 并等待 onSent 回调。
                 lock.unlock()
                 continue
             }
@@ -1459,12 +1351,21 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
     }
 }
 
-/// 单线程串行驱动的 lwIP raw API 桥接管理器（严禁与 hev 同时初始化）。
+/// 单线程串行驱动的纯 Swift 用户态 TCP/IP 协议栈桥接管理器（替代原 hev + lwIP）。
 final class LwIPDirectBridge: @unchecked Sendable {
     static let shared = LwIPDirectBridge()
 
+    /// 桥的所有权令牌：只有当前 owner 能停掉自己启动的栈。
+    struct OwnerToken: Equatable, Sendable {
+        fileprivate let owner: ObjectIdentifier
+        fileprivate let generation: UInt64
+    }
+
     let queue = DispatchQueue(label: "com.alick.flame.lwip.direct", qos: .userInitiated)
+    private let stack = SwiftTCPStack()
     private var timer: DispatchSourceTimer?
+    private var timerDeadlineMs: UInt64 = 0
+    private var timerGeneration: UInt64 = 0
     private let streamsLock = NSLock()
     private var streams: [UInt64: LwIPTCPStream] = [:]
     private var onOutputPacket: (@Sendable (Data) -> Void)?
@@ -1473,11 +1374,16 @@ final class LwIPDirectBridge: @unchecked Sendable {
     private var outputBatchDepth = 0
     private var onAcceptConn: (@Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void)?
 
-    /// 入站包的突发合并：pump 逐包调 input 时只入队，由 lwIP 串行队列一次灌一批，
+    private let ownerLock = NSLock()
+    private var currentToken: OwnerToken?
+    private var nextGeneration: UInt64 = 0
+
+    /// 入站包的突发合并：pump 逐包调 input 时只入队，由串行队列一次灌一批，
     /// 把每包一次 queue.async 降到每批一次。FLAME_LWIP_INPUT_BATCH=0 可回退逐包。
     private static let inputBatchEnabled =
         Foundation.ProcessInfo.processInfo.environment["FLAME_LWIP_INPUT_BATCH"] != "0"
     private static let maxPendingInput = 1024
+    private static let maxInputDrainBatches = 4
     private let inputLock = NSLock()
     private var pendingInput: [Data] = []
     private var inputDrainScheduled = false
@@ -1516,88 +1422,109 @@ final class LwIPDirectBridge: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     func start(
+        owner: AnyObject,
         mtu: Int,
         onOutput: @escaping @Sendable (Data) -> Void,
         onOutputBatch: (@Sendable ([Data]) -> Void)? = nil,
         onAccept: @escaping @Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void
-    ) {
-        // 同步开放入站排队：避免 startLwIPDirectBridge 刚设 running=true、queue.async 尚未执行时丢弃首包 SYN。
+    ) -> OwnerToken {
+        let token: OwnerToken
+        ownerLock.lock()
+        nextGeneration &+= 1
+        token = OwnerToken(owner: ObjectIdentifier(owner), generation: nextGeneration)
+        currentToken = token
+        ownerLock.unlock()
+
+        // 新栈就绪前先关闭入站闸门，旧栈的残留包与旧 owner 的流都在下面清理
         inputLock.lock()
-        inputStopped = false
+        inputStopped = true
         pendingInput.removeAll(keepingCapacity: true)
         inputDrainScheduled = false
         inputLock.unlock()
 
-        queue.async {
-            self.timer?.cancel()
-            self.timer = nil
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.isCurrent(token) else { return }
+            self.cancelTimer()
             self.outputBatchBuf.removeAll(keepingCapacity: true)
             self.outputBatchDepth = 0
+
+            // 重入启动：旧流先失败并从表里摘除，避免残留到新栈生命周期
+            self.streamsLock.lock()
+            let staleStreams = Array(self.streams.values)
+            self.streams.removeAll()
+            self.streamsLock.unlock()
+            for stream in staleStreams {
+                stream.handleErrOnLwIPQueue(code: -1)
+            }
+
             self.onOutputPacket = onOutput
             self.onOutputBatch = onOutputBatch
             self.onAcceptConn = onAccept
-            let ctx = Unmanaged.passUnretained(self).toOpaque()
-            let rc = lwip_bridge_init(
-                UInt16(max(576, min(mtu, 9000))),
-                { pkt, len, rawCtx in
-                    guard let pkt, len > 0, let rawCtx else { return }
-                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-                    bridge.emitOutput(Data(bytes: pkt, count: len))
-                },
-                { connID, srcIP, srcPort, dstIP, dstPort, isV6, rawCtx in
-                    guard let rawCtx else { return }
-                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-                    let sIP = srcIP.map { String(cString: $0) } ?? ""
-                    let dIP = dstIP.map { String(cString: $0) } ?? ""
-                    let stream = LwIPTCPStream(connID: connID, bridge: bridge)
-                    bridge.streamsLock.lock()
-                    bridge.streams[connID] = stream
-                    bridge.streamsLock.unlock()
-                    bridge.onAcceptConn?(stream, sIP, srcPort, dIP, dstPort, isV6 != 0)
-                },
-                { connID, data, len, isEOF, rawCtx in
-                    guard let rawCtx else { return }
-                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-                    let stream = bridge.stream(for: connID)
-                    let chunk: Data? = (data != nil && len > 0) ? Data(bytes: data!, count: len) : nil
-                    stream?.handleRecvOnLwIPQueue(data: chunk, isEOF: isEOF != 0)
-                },
-                { connID, _, rawCtx in
-                    guard let rawCtx else { return }
-                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-                    bridge.stream(for: connID)?.handleSentOnLwIPQueue()
-                },
-                { connID, errCode, rawCtx in
-                    guard let rawCtx else { return }
-                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
-                    bridge.stream(for: connID)?.handleErrOnLwIPQueue(code: errCode)
-                },
-                ctx
-            )
-            if rc != 0 {
-                Diag.log("proxy", "lwip_bridge_init 失败 rc=\(rc)")
-                return
-            }
-            let t = DispatchSource.makeTimerSource(queue: self.queue)
-            t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
-            t.setEventHandler { lwip_bridge_timer_tick() }
-            t.resume()
-            self.timer = t
-            Diag.log("proxy", "lwip-direct 启动完成 mtu=\(mtu)（零回环 SOCKS5）")
-        }
-    }
 
-    func stop() {
-        queue.async {
+            // 入站闸门在 stack.start 之前打开；drainInput 排在本闭包之后，
+            // 串行队列保证 stack 只在 stack.start 返回后才收到入站包。
             self.inputLock.lock()
-            self.inputStopped = true
             self.pendingInput.removeAll(keepingCapacity: true)
             self.inputDrainScheduled = false
+            self.inputStopped = false
             self.inputLock.unlock()
-            self.timer?.cancel()
-            self.timer = nil
-            lwip_bridge_shutdown()
+
+            self.stack.start(
+                mtu: mtu,
+                onOutput: { [weak self] pkt in
+                    self?.emitOutput(pkt)
+                },
+                onAccept: { [weak self] connID, srcIP, srcPort, dstIP, dstPort, isV6 in
+                    guard let self else { return }
+                    let stream = LwIPTCPStream(connID: connID, bridge: self)
+                    self.streamsLock.lock()
+                    self.streams[connID] = stream
+                    self.streamsLock.unlock()
+                    self.onAcceptConn?(stream, srcIP, srcPort, dstIP, dstPort, isV6)
+                },
+                onRecv: { [weak self] connID, chunk, isEOF in
+                    guard let self else { return }
+                    self.stream(for: connID)?.handleRecvOnLwIPQueue(data: chunk, isEOF: isEOF)
+                },
+                onSent: { [weak self] connID, _ in
+                    guard let self else { return }
+                    self.stream(for: connID)?.handleSentOnLwIPQueue()
+                },
+                onErr: { [weak self] connID, errCode in
+                    guard let self else { return }
+                    self.stream(for: connID)?.handleErrOnLwIPQueue(code: errCode)
+                }
+            )
+            self.rescheduleTimer()
+            Diag.log("proxy", "swift-tcp-stack 启动完成 mtu=\(mtu)（纯 Swift 零 hev / 零 lwIP）")
+        }
+        return token
+    }
+
+    func stop(_ token: OwnerToken) {
+        ownerLock.lock()
+        guard currentToken == token else {
+            ownerLock.unlock()
+            return
+        }
+        currentToken = nil
+        ownerLock.unlock()
+
+        // 调用线程立即关闸，阻断新包入队
+        inputLock.lock()
+        inputStopped = true
+        pendingInput.removeAll(keepingCapacity: true)
+        inputDrainScheduled = false
+        inputLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.hasNoOwner else { return }
+            self.cancelTimer()
+            self.stack.shutdown()
             self.streamsLock.lock()
             let activeStreams = Array(self.streams.values)
             self.streams.removeAll()
@@ -1613,9 +1540,29 @@ final class LwIPDirectBridge: @unchecked Sendable {
         }
     }
 
+    func isCurrent(_ token: OwnerToken) -> Bool {
+        ownerLock.lock(); defer { ownerLock.unlock() }
+        return currentToken == token
+    }
+
+    private var hasNoOwner: Bool {
+        ownerLock.lock(); defer { ownerLock.unlock() }
+        return currentToken == nil
+    }
+
     func input(_ packet: Data) {
         guard Self.inputBatchEnabled else {
-            queue.async { Self.feed(packet) }
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.inputLock.lock()
+                let stopped = self.inputStopped
+                self.inputLock.unlock()
+                guard !stopped else { return }
+                self.beginOutputBatch()
+                self.stack.input(packet)
+                self.endOutputBatch()
+                self.rescheduleTimer()
+            }
             return
         }
         inputLock.lock()
@@ -1644,7 +1591,8 @@ final class LwIPDirectBridge: @unchecked Sendable {
     }
 
     private func drainInput() {
-        while true {
+        var batches = 0
+        while batches < Self.maxInputDrainBatches {
             inputLock.lock()
             if inputStopped || pendingInput.isEmpty {
                 inputDrainScheduled = false
@@ -1655,8 +1603,18 @@ final class LwIPDirectBridge: @unchecked Sendable {
             pendingInput.removeAll(keepingCapacity: true)
             inputLock.unlock()
             beginOutputBatch()
-            for packet in batch { Self.feed(packet) }
+            for packet in batch { stack.input(packet) }
             endOutputBatch()
+            rescheduleTimer()
+            batches += 1
+        }
+        // 单次 drain 有界，余量重新排队，避免饿死同队列的定时器/stop/cancel
+        inputLock.lock()
+        let more = !inputStopped && !pendingInput.isEmpty
+        if !more { inputDrainScheduled = false }
+        inputLock.unlock()
+        if more {
+            queue.async { [weak self] in self?.drainInput() }
         }
     }
 
@@ -1665,15 +1623,78 @@ final class LwIPDirectBridge: @unchecked Sendable {
         return droppedInputPackets
     }
 
-    private static func feed(_ packet: Data) {
-        packet.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = lwip_bridge_input(base.assumingMemoryBound(to: UInt8.self), raw.count)
-        }
+    func activeConnections() -> UInt32 {
+        streamsLock.lock(); defer { streamsLock.unlock() }
+        return UInt32(streams.count)
     }
 
-    func activeConnections() -> UInt32 {
-        lwip_bridge_active_conns()
+    private func cancelTimer() {
+        timerGeneration &+= 1
+        timer?.cancel()
+        timer = nil
+        timerDeadlineMs = 0
+    }
+
+    /// 按协议栈给出的最近期限挂一次性定时器；空闲时不再按固定 50ms 轮询。
+    private func rescheduleTimer() {
+        guard let deadline = stack.nextTimerDeadlineMs() else {
+            if timer != nil { cancelTimer() }
+            return
+        }
+        if timer != nil && timerDeadlineMs <= deadline { return }
+        let now = stack.currentTimeMs()
+        let delayMs = deadline > now ? Int(min(deadline - now, UInt64(Int.max))) : 0
+        timerGeneration &+= 1
+        let generation = timerGeneration
+        timer?.cancel()
+        timerDeadlineMs = deadline
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + .milliseconds(delayMs), repeating: .never)
+        t.setEventHandler { [weak self] in
+            guard let self, self.timerGeneration == generation else { return }
+            self.timer = nil
+            self.timerDeadlineMs = 0
+            self.beginOutputBatch()
+            self.stack.timerTick()
+            self.endOutputBatch()
+            self.rescheduleTimer()
+        }
+        t.resume()
+        timer = t
+    }
+
+    fileprivate func writeOnStackQueue(connID: UInt64, data: Data) -> Int {
+        let written = stack.write(connID: connID, data: data)
+        rescheduleTimer()
+        return written
+    }
+
+    fileprivate func recvedOnStackQueue(connID: UInt64, length: Int) {
+        beginOutputBatch()
+        stack.recved(connID: connID, length: length)
+        endOutputBatch()
+        rescheduleTimer()
+    }
+
+    fileprivate func shutdownWriteOnStackQueue(connID: UInt64) {
+        beginOutputBatch()
+        stack.shutdownWrite(connID: connID)
+        endOutputBatch()
+        rescheduleTimer()
+    }
+
+    fileprivate func closeOnStackQueue(connID: UInt64) {
+        beginOutputBatch()
+        stack.close(connID: connID)
+        endOutputBatch()
+        rescheduleTimer()
+    }
+
+    fileprivate func abortOnStackQueue(connID: UInt64) {
+        beginOutputBatch()
+        stack.abort(connID: connID)
+        endOutputBatch()
+        rescheduleTimer()
     }
 
     fileprivate func stream(for connID: UInt64) -> LwIPTCPStream? {
@@ -1692,7 +1713,8 @@ extension StreamProxyEngine {
     func startLwIPDirectBridge() {
         running = true
         nonisolated(unsafe) weak var weakEngine = self
-        LwIPDirectBridge.shared.start(
+        let token = LwIPDirectBridge.shared.start(
+            owner: self,
             mtu: mtu,
             onOutput: { pkt in
                 guard let engine = weakEngine, engine.running else { return }
@@ -1712,6 +1734,8 @@ extension StreamProxyEngine {
                     dstIP: dstIP, dstPort: dstPort)
             }
         )
+        // 调用方 ensureHevStarted 持有 hevLock；stop() 在同一把锁下取用/清空 token
+        lwipBridgeToken = token
     }
 
     func handleLwIPDirectAccept(
@@ -1728,10 +1752,31 @@ extension StreamProxyEngine {
         let releaseSlot: @Sendable () -> Void = {
             if slotOnce.fire() { weakEngine?.releaseStream() }
         }
+        let connQueue = DispatchQueue(label: "com.alick.flame.lwip.conn.\(stream.connID)", qos: .userInitiated)
+        // 提示表查询、GeoIP、MITM 裁决与拨号全部移到本连接的 connQueue，
+        // 不阻塞 LwIPDirectBridge 的单线程协议栈队列。
+        connQueue.async { [weak self] in
+            guard let self, self.running else {
+                stream.cancel()
+                releaseSlot()
+                return
+            }
+            self.dispatchLwIPDirectStream(
+                stream: stream, srcIP: srcIP, srcPort: srcPort,
+                dstIP: dstIP, dstPort: dstPort,
+                connQueue: connQueue, releaseSlot: releaseSlot)
+        }
+    }
 
+    private func dispatchLwIPDirectStream(
+        stream: LwIPTCPStream,
+        srcIP: String, srcPort: UInt16,
+        dstIP: String, dstPort: UInt16,
+        connQueue: DispatchQueue,
+        releaseSlot: @escaping @Sendable () -> Void
+    ) {
         let h = takeFiveTupleHint(srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort)
         let target = h?.domain ?? h?.realIP ?? dstIP
-        let connQueue = DispatchQueue(label: "com.alick.flame.lwip.conn.\(stream.connID)", qos: .userInitiated)
 
         // MITM：与 hev 路径同一判定（名单 + 外部 LAN 来源门控）。
         // lwip-direct 没有回环 SOCKS5 成功回复这一步——TCP 已在 lwIP
@@ -1756,7 +1801,7 @@ extension StreamProxyEngine {
                     return
                 }
                 guard let bridge = ProxyStreamFD(stream) else {
-                    Diag.log("mitm", "\(engineName) lwip-direct socketpair 桥创建失败 \(mitmHost):\(dstPort)")
+                    Diag.log(.error, "mitm", "\(engineName) lwip-direct socketpair 桥创建失败 \(mitmHost):\(dstPort)")
                     stream.cancel()
                     releaseSlot()
                     return
@@ -1901,7 +1946,7 @@ extension StreamProxyEngine {
                         sourcePort: srcPort,
                         dialUpstream: dial)
                     if !ok {
-                        Diag.log("mitm", "\(engineName) lwip-direct 接管失败 \(mitmHost):\(dstPort)")
+                        Diag.log(.info, "mitm", "\(engineName) lwip-direct 接管失败 \(mitmHost):\(dstPort)")
                     }
                 }
             }

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 /// mihomo 的 JLS 客户端（`jls-opts`），AnyTLS 用它取代普通 TLS 建连。
 ///
@@ -111,8 +112,12 @@ enum JLSAuth {
     static func clientHelloFakeRandom(authData: Data, username: String,
                                       password: String) -> Data? {
         while true {
-            let seed = Data(QUICRandomBytes(UInt(seedLength)))
-            guard seed.count == seedLength else { return nil }
+            var seed = Data(count: seedLength)
+            let status = seed.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, seedLength, base)
+            }
+            guard status == errSecSuccess, seed.count == seedLength else { return nil }
             guard let sealed = seal(seed: seed, authData: authData,
                                     username: username, password: password),
                   sealed.count == randomLength else { return nil }
@@ -135,7 +140,8 @@ enum JLSAuth {
         }
         guard let keyNonce = keyAndNonce(authData: Data(message),
                                          username: username, password: password),
-              let opened = QUICGCMOpen(keyNonce.key, keyNonce.nonce, fakeRandom) else {
+              let opened = gcmOpen(key: keyNonce.key, nonce: keyNonce.nonce,
+                                   ciphertext: fakeRandom) else {
             return false
         }
         return opened.count == seedLength
@@ -145,7 +151,31 @@ enum JLSAuth {
                              password: String) -> Data? {
         guard let keyNonce = keyAndNonce(authData: authData, username: username,
                                          password: password) else { return nil }
-        return QUICGCMSeal(keyNonce.key, keyNonce.nonce, seed)
+        return gcmSeal(key: keyNonce.key, nonce: keyNonce.nonce, plaintext: seed)
+    }
+
+    private static func gcmSeal(key: Data, nonce: Data, plaintext: Data) -> Data? {
+        guard key.count == 32, !nonce.isEmpty,
+              let gcmNonce = try? AES.GCM.Nonce(data: nonce),
+              let box = try? AES.GCM.seal(plaintext, using: SymmetricKey(data: key),
+                                          nonce: gcmNonce) else {
+            return nil
+        }
+        return box.ciphertext + box.tag
+    }
+
+    private static func gcmOpen(key: Data, nonce: Data, ciphertext: Data) -> Data? {
+        guard key.count == 32, !nonce.isEmpty, ciphertext.count >= 16,
+              let gcmNonce = try? AES.GCM.Nonce(data: nonce) else {
+            return nil
+        }
+        let bodyCount = ciphertext.count - 16
+        let ct = ciphertext.prefix(bodyCount)
+        let tag = ciphertext.suffix(16)
+        guard let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ct, tag: tag) else {
+            return nil
+        }
+        return try? AES.GCM.open(box, using: SymmetricKey(data: key))
     }
 
     private static func keyAndNonce(authData: Data, username: String,

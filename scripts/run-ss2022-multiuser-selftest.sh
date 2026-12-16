@@ -70,7 +70,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED -D RESTLS_JLS
     "$D/ProbeStub.swift" \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift ne/Proxy/Core/Blake3.swift \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     Tools/SS2022MultiUserSelfTest.swift \

@@ -24,7 +24,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/reality-pending-send"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 mkdir -p "$D"
@@ -66,27 +65,18 @@ info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)" >/dev/null 2>&1 \
     || fail "python3 没有可用的 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
-[ -d "$FW/SDPTransport.framework" ] || fail "缺少 $FW/SDPTransport.framework（先跑 scripts/build-transport-libs.sh）"
 
 # ── 编译探针 ────────────────────────────────────────────────────────────
 info "编译 RealityTLS + pending-send 探针"
-retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o" \
-    || fail "RealityTLS.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal \
     -suppress-warnings -parse-as-library \
-    -import-objc-header Tools/RealityPendingPayloadSelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
-    "$D/RealityTLS.o" \
+    "${SELFTEST_INCLUDES[@]}"  \
     Tools/RealityPendingPayloadSelfTest/main.swift \
-    -F "$FW" -framework SDPTransport -framework Foundation \
-    -framework Network -framework Security -lc++ \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -o "$D/probe" || fail "pending-send 探针编译失败"
+      -framework Foundation \
+    -framework Network -framework Security  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe" || fail "pending-send 探针编译失败"
 PROBE="$D/probe"
 
 # ── 对端服务端（真实 TCP / TLS）─────────────────────────────────────────

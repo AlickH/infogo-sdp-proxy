@@ -11,23 +11,10 @@ mkdir -p build
 
 D="build/ipv6-direct"
 mkdir -p "$D"
-FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
-[ -f "$FW/SDPTransport" ] || { echo "缺少 BoringSSL：$FW" >&2; exit 1; }
 
 echo "==> 编译 ObjC++ 桥"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
-    -c ne/MITM/MITMTLSServer.mm -o "$D/MITMTLSServer.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
-    -c ne/Proxy/Core/BoringTLS.mm -o "$D/BoringTLS.o"
 
 echo "==> 编译 QuickJS"
-QJS_OBJS=()
-for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c flame_js.c; do
-  o="$D/qjs-${f%.c}.o"
-  clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$o"
-  QJS_OBJS+=("$o")
-done
 
 echo "==> 编译 C 桥"
 C_OBJS=()
@@ -46,8 +33,7 @@ FLAMESHARED_MOD="Packages/FlameShared/.build/release"
 echo "==> 编译"
 swiftc -O -swift-version 5 -parse-as-library \
   -DBORING_TLS \
-  -import-objc-header Tools/IPv6DirectBridge.h \
-  -I"$FW/Headers" -Ine -Ithird_party/hev/include -IVendor/QuickJS -I"$FLAMESHARED_MOD" -F"$FWDIR" \
+   -Ine -Ithird_party/hev/include  -I"$FLAMESHARED_MOD"  \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
   ne/Merged/Net/RequestLog.swift \
   ne/Merged/Rule/ProtocolSniffer.swift \
@@ -79,13 +65,11 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/SwiftQUIC/QUICHuffman.swift \
   Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
   "$FLAMESHARED_MOD/libFlameShared.a" \
-  "$D/MITMTLSServer.o" "$D/BoringTLS.o" "${QJS_OBJS[@]}" "${C_OBJS[@]}" \
-  -framework SDPTransport -lc++ \
-  -Xlinker -rpath -Xlinker "$FWDIR" \
+     "${C_OBJS[@]}" \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \
   -F Vendor/Tsbridge.xcframework/macos-arm64_x86_64 -framework Tsbridge \
   -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml \
-  -o build/ipv6-direct-selftest
+  ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/MITM/MITMTLSServer.swift -framework Security -framework JavaScriptCore -o build/ipv6-direct-selftest
 
 LOG="$(mktemp -t ipv6-direct-oslog)"
 echo "==> 采集 os_log: ${LOG}"

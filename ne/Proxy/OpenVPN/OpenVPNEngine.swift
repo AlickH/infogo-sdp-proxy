@@ -549,7 +549,7 @@ final class OVPNTransport: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.alick.flame.ovpn.transport")
     private let condition = NSCondition()
 
-    private var conn: NWConnection?
+    private var conn: ManagedNWConnection?
     private var ready = false
     private var failure: Error?
     private var closed = false
@@ -621,10 +621,10 @@ final class OVPNTransport: @unchecked Sendable {
             setFailure(OVPNError.config("端口无效 \(port)"))
             return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(connectHost), port: nwPort, using: params)
+        let conn = ManagedNWConnection(host: NWEndpoint.Host(connectHost), port: nwPort, using: params)
         condition.lock(); self.conn = conn; condition.unlock()
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
             switch state {
             case .ready:
                 self.condition.lock()
@@ -634,8 +634,10 @@ final class OVPNTransport: @unchecked Sendable {
                 self.receiveLoop()
             case .failed(let error):
                 self.setFailure(OVPNError.tls("传输失败：\(error)"))
+                conn.close()
             case .cancelled:
                 self.setFailure(OVPNError.closed)
+                conn.close()
             case .waiting(let error):
                 let reason = "\(error)"
                 self.condition.lock()
@@ -653,20 +655,26 @@ final class OVPNTransport: @unchecked Sendable {
     func waitReady(timeout: TimeInterval) -> Error? {
         let deadline = Date().addingTimeInterval(timeout)
         condition.lock()
-        defer { condition.unlock() }
         while !ready && failure == nil && !closed {
             if !condition.wait(until: deadline) { break }
         }
-        if let failure { return failure }
-        if ready { return nil }
-        let waiting = lastWaitingReason
-        if let waiting {
-            return OVPNError.timeout("连接 \(host):\(port) 超时"
-                + "（最近一次等待原因：\(waiting)"
-                + (net.interfaceName.isEmpty ? "" : "；interface-name=\(net.interfaceName)")
-                + "）")
+        var result: Error?
+        if let failure {
+            result = failure
+        } else if !ready {
+            let waiting = lastWaitingReason
+            if let waiting {
+                result = OVPNError.timeout("连接 \(host):\(port) 超时"
+                    + "（最近一次等待原因：\(waiting)"
+                    + (net.interfaceName.isEmpty ? "" : "；interface-name=\(net.interfaceName)")
+                    + "）")
+            } else {
+                result = OVPNError.timeout("连接 \(host):\(port) 超时")
+            }
         }
-        return OVPNError.timeout("连接 \(host):\(port) 超时")
+        condition.unlock()
+        if result != nil { close() }
+        return result
     }
 
     func send(_ packet: Data) {
@@ -718,7 +726,7 @@ final class OVPNTransport: @unchecked Sendable {
         self.conn = nil
         condition.broadcast()
         condition.unlock()
-        conn?.cancel()
+        conn?.close()
     }
 
     private func setFailure(_ error: Error) {
@@ -750,10 +758,12 @@ final class OVPNTransport: @unchecked Sendable {
                 }
                 if let error {
                     self.setFailure(OVPNError.tls("接收失败：\(error)"))
+                    self.close()
                     return
                 }
                 if isComplete {
                     self.setFailure(OVPNError.closed)
+                    self.close()
                     return
                 }
                 self.receiveLoop()
@@ -764,6 +774,7 @@ final class OVPNTransport: @unchecked Sendable {
                 if let data, !data.isEmpty { self.onPacket?(data) }
                 if let error {
                     self.setFailure(OVPNError.tls("接收失败：\(error)"))
+                    self.close()
                     return
                 }
                 // UDP 的 receiveMessage 对每个 datagram 都返回 isComplete=true，
@@ -1543,6 +1554,48 @@ final class OVPNProbe: @unchecked Sendable {
 
 // MARK: - 客户端
 
+/// OpenVPN 会话与重连计数（线程安全），供 `Diag` 周期采样。
+enum OVPNMetrics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var registered = false
+    nonisolated(unsafe) private static var activeSessions = 0
+    nonisolated(unsafe) private static var reconnectTotal = 0
+    nonisolated(unsafe) private static var consecutiveFailures = 0
+
+    static func register() {
+        lock.lock()
+        let already = registered
+        registered = true
+        lock.unlock()
+        guard !already else { return }
+        Diag.registerLinkMetricsSource("openvpn") { OVPNMetrics.snapshot() }
+    }
+
+    static func sessionStarted() {
+        lock.lock(); activeSessions += 1; lock.unlock()
+    }
+
+    static func sessionEnded() {
+        lock.lock(); activeSessions = max(0, activeSessions - 1); lock.unlock()
+    }
+
+    static func recordReconnect() {
+        lock.lock(); reconnectTotal += 1; consecutiveFailures += 1; lock.unlock()
+    }
+
+    static func established() {
+        lock.lock(); consecutiveFailures = 0; lock.unlock()
+    }
+
+    static func snapshot() -> ProtocolLinkMetrics {
+        lock.lock(); defer { lock.unlock() }
+        return ProtocolLinkMetrics(activeConnections: activeSessions,
+                                   reconnectCount: reconnectTotal,
+                                   inFlight: 0,
+                                   consecutiveFailures: consecutiveFailures)
+    }
+}
+
 /// 一次 OpenVPN 会话（含重连与重协商）。
 final class OVPNClient: @unchecked Sendable {
     private let config: OVPNClientConfiguration
@@ -1606,6 +1659,7 @@ final class OVPNClient: @unchecked Sendable {
     }
 
     func start() {
+        OVPNMetrics.register()
         queue.async { [weak self] in self?.runLoop() }
     }
 
@@ -1741,7 +1795,12 @@ final class OVPNClient: @unchecked Sendable {
 
             stopCondition.lock()
             let stopNow = stopped
-            if !stopNow { _ = stopCondition.wait(until: Date().addingTimeInterval(backoff)) }
+            if !stopNow {
+                OVPNMetrics.recordReconnect()
+                // 有上限的指数退避 + 抖动，避免服务端故障时所有节点同一时刻重连。
+                let delay = min(30, backoff * Double.random(in: 0.8...1.2))
+                _ = stopCondition.wait(until: Date().addingTimeInterval(delay))
+            }
             let stillStopped = stopped
             stopCondition.unlock()
             if stopNow || stillStopped { break }
@@ -1761,6 +1820,7 @@ final class OVPNClient: @unchecked Sendable {
         stateLock.lock()
         established = value
         stateLock.unlock()
+        if value { OVPNMetrics.established() }
         onStateChange?(value)
     }
 
@@ -1771,6 +1831,7 @@ final class OVPNClient: @unchecked Sendable {
         control = nil
         transport = nil
         stateLock.unlock()
+        if activeTransport != nil { OVPNMetrics.sessionEnded() }
         activeControl?.close()
         activeTransport?.close()
         // TLS 对象只在控制线程上释放（SSL 句柄不跨线程）
@@ -1786,6 +1847,7 @@ final class OVPNClient: @unchecked Sendable {
         stateLock.lock()
         self.transport = transport
         stateLock.unlock()
+        OVPNMetrics.sessionStarted()
         let cryptor = try config.controlCryptor()
         let control = OVPNControlChannel(transport: transport, cryptor: cryptor,
                                          isTCP: config.proto == "tcp")

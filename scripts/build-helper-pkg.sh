@@ -40,10 +40,6 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 BIN_SRC="build/DerivedData/Build/Products/Release/FlameHelper"
-SIGNED_EMBED="build/DerivedData/Build/Products/Release/Flame.app/Contents/Library/Helpers/FlameHelper"
-if [ "$SKIP_BUILD" -eq 1 ] && [ -x "$SIGNED_EMBED" ]; then
-    BIN_SRC="$SIGNED_EMBED"
-fi
 [ -x "$BIN_SRC" ] || { echo "未找到可执行文件: $BIN_SRC" >&2; exit 1; }
 
 WORK_DIR="$(mktemp -d /tmp/flame-helper-pkg.XXXXXX)"

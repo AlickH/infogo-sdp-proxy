@@ -239,7 +239,6 @@ for _ in $(seq 1 100); do
 done
 
 echo "==> 编译原生客户端自检程序（与 App 同一份源码）"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
 cat > "$WORK/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -271,13 +270,8 @@ enum SSRandom {
     }
 }
 EOF
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$WORK/RealityTLS.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$WORK/QUICTLSBridge.o"
 swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}"  \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift \
@@ -286,10 +280,10 @@ swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Reality/RealityVision.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/GRPCTransport.swift \
     ne/Merged/Net/UDPFlow.swift \
-    "$WORK/ProbeStub.swift" "$WORK/RealityTLS.o" "$WORK/QUICTLSBridge.o" \
+    "$WORK/ProbeStub.swift"   \
     Tools/VLESSMuxSelfTest/main.swift \
-    -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
-    -framework Network -framework Security -lc++ -o "$WORK/vless-mux-selftest"
+    -F "$(dirname "$FW")"  -framework Foundation \
+    -framework Network -framework Security  ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$WORK/vless-mux-selftest"
 
 conn_count() {
     if [ -f "$WORK/conns.log" ]; then wc -l < "$WORK/conns.log" | tr -d ' '; else echo 0; fi

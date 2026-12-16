@@ -31,7 +31,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/vmess-udp-transport"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -40,16 +39,7 @@ mkdir -p "$D/mihomo-home"
 
 # JLS.swift（VMessDialer 的 jls-opts 依赖）用 QUICTLSBridge 的 AES-256-GCM。
 # 本探针不跑 JLS，但生产代码编译/链接需要这份桥与符号（与 run-jls-vmess 一致）。
-FW="$SELFTEST_TRANSPORT_FW"
 mkdir -p "$D"
-cat > "$D/jls-bridge.h" <<'JLSBRIDGE'
-#import <Foundation/Foundation.h>
-#import "QUICTLSBridge.h"
-JLSBRIDGE
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
-    -I "$FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-
 
 PIDS=()
 cleanup() {
@@ -104,7 +94,7 @@ PYWAIT
 # ── 依赖检查 ─────────────────────────────────────────────────────────
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
 SING_BOX_BIN="${SING_BOX_BIN:-${SING_BOX:-}}"
@@ -126,8 +116,6 @@ echo "sing-box: ${SING_BOX_BIN}（$("$SING_BOX_BIN" version 2>&1 | head -1)）"
 info "编译 VMess UDP 探针（生产 VMessDialer + VMessUDPTransport）"
 swiftc -swift-version 6 -O -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
-    -import-objc-header "$D/jls-bridge.h" \
-    -I "$FW/SDPTransport.framework/Headers" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
@@ -144,11 +132,8 @@ swiftc -swift-version 6 -O -suppress-warnings \
     Tools/RealityShadowSelfTestSupport.swift \
     Tools/RestlsSelfTestStub.swift \
     Tools/VMessSelfTest/main.swift \
-    "$D/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation -framework CryptoKit \
-    -Xlinker -rpath -Xlinker "$FW" -lc++ \
-    -o "$D/vmess-udp-transport-selftest" || fail "VMess UDP 传输探针编译失败"
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$D/vmess-udp-transport-selftest" || fail "VMess UDP 传输探针编译失败"
 PROBE="$D/vmess-udp-transport-selftest"
 
 echo "==> 注册期矩阵（h2/http/httpupgrade + xudp）"

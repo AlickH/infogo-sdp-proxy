@@ -13,12 +13,14 @@ struct ConfigIssue: CustomStringConvertible {
 final class MITMRuntime {
     struct HostList {
         func shouldIntercept(host: String, port: UInt16) -> Bool { false }
+        func shouldInterceptAnyPort(host: String) -> Bool { false }
     }
 
     struct Settings {
         var enabled = false
         var hostList = HostList()
         var hostname: [String] = []
+        var autoQUICBlock = false
     }
 
     enum Decision {
@@ -31,6 +33,7 @@ final class MITMRuntime {
     }
 
     let mitm = Settings()
+    let hostList = HostList()
     let transactions = TransactionStore()
     var caCertificatePath: String? { nil }
     let issues: [ConfigIssue] = []

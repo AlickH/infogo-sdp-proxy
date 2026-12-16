@@ -79,7 +79,7 @@ else
 fi
 
 echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
-defaults write com.alick.flame "sdp.merged.vpnWanted" -bool true 2>/dev/null || true
+defaults write com.alick.flame "flame.merged.vpnWanted" -bool true 2>/dev/null || true
 rm -f /tmp/sdpvpn.log
 open -a "$DST"
 

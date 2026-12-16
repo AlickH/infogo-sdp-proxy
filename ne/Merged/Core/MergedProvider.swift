@@ -30,6 +30,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     var providerRefreshObserver: NSObjectProtocol?
     var pathMonitor: NWPathMonitor?
     var lastPathKey = ""
+    /// 路径监控、1.5s 延迟重采样与整体去抖共用同一条串行队列；路径相关状态只在队列上读写。
+    let pathMonitorQueue = DispatchQueue(label: "com.alick.flame.path")
+    var pathResampleWorkItem: DispatchWorkItem?
+    var pathRefreshWorkItem: DispatchWorkItem?
     var diagTimer: DispatchSourceTimer?
     /// rulesets 缓存目录与缓存文件的 vnode 事件监听（规则表重建的事件触发入口）。
     var ruleSetWatcher: RuleSetCacheWatcher?
@@ -442,7 +446,6 @@ final class MergedProvider: NEPacketTunnelProvider {
             quicBlockPolicies: Self.quicBlockPolicies(profile: profile),
             udpDisabledPolicies: Self.udpDisabledPolicies(profile: profile),
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
-        startPathMonitor()
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
         for issue in localProxy.issues { Diag.log(.warning, "proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
@@ -478,6 +481,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             d?.resolveDirectIPv4(host).map { IPPrefix.string($0) }
         }
         dispatcher = d
+        // 路径回调可能立刻触发 refreshExcludesForPath，必须在 dispatcher 就绪后再启动监控。
+        startPathMonitor()
 
         // 配置变更检查：config.json 变了就热应用。不能高频扫（无谓 IO），
         // 1 秒足够——功能开关不是要求毫秒级响应的操作。

@@ -9,7 +9,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private static let context = "shadowsocks 2022 session subkey"
     private static let maxQueuedReplies = 1024
 
-    private let connection: NWConnection
+    private let connection: ManagedNWConnection
     private let queue: DispatchQueue
     private let psk: Data
     private let headerCipher: AESECBCipher?
@@ -47,10 +47,18 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
             psk: psk, salt: sid, length: method.keyLength)
         let params = NWParameters.udp
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: server)
-        self.connection = NWConnection(
+        self.connection = ManagedNWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
             using: params)
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.close()
+            default:
+                break
+            }
+        }
         connection.start(queue: queue)
         readNext()
     }
@@ -180,7 +188,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         pushQueue = nil
         pushHandler = nil
         lock.unlock()
-        connection.cancel()
+        connection.close()
         semaphore.signal()
         if let q, let h {
             q.async { h(nil) }

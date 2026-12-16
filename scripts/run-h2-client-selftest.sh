@@ -29,7 +29,7 @@ echo "  源站 127.0.0.1:$PORT"
 echo "==> 编译/运行 Swift 探针"
 swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/HTTP2/HTTP2Client.swift ne/Proxy/HTTP2/HPACK.swift \
-  ne/Proxy/SwiftQUIC/QUICHuffman.swift \
+  ne/Proxy/SwiftQUIC/QUICHuffman.swift ne/Proxy/Core/ProxyStream.swift \
   Tools/H2ClientTestSupport.swift Tools/H2ClientSelfTest.swift \
   -framework Network -framework Foundation \
   -o "$BUILD/h2-client-selftest" || { echo "❌ 探针编译失败"; exit 1; }
@@ -64,7 +64,8 @@ fi
 echo "==> 编译/运行连接池自检"
 swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/HTTP2/HTTP2Client.swift ne/Proxy/HTTP2/HPACK.swift \
-  ne/Proxy/SwiftQUIC/QUICHuffman.swift ne/MITM/H2UpstreamPool.swift \
+  ne/Proxy/SwiftQUIC/QUICHuffman.swift ne/Proxy/Core/ProxyStream.swift \
+  ne/MITM/H2UpstreamPool.swift \
   Tools/H2ClientTestSupport.swift Tools/H2PoolSelfTest.swift \
   -framework Network -framework Foundation \
   -o "$BUILD/h2-pool-selftest" || { echo "❌ 连接池自检编译失败"; exit 1; }

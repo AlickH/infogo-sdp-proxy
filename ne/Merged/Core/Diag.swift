@@ -3,6 +3,27 @@ import os
 import Synchronization
 import Darwin
 
+/// 单个协议模块的链路快照，由模块维护线程安全计数、Diag 周期读取。
+struct ProtocolLinkMetrics: Sendable {
+    var activeConnections: Int = 0
+    var reconnectCount: Int = 0
+    var inFlight: Int = 0
+    var consecutiveFailures: Int = 0
+
+    static let zero = ProtocolLinkMetrics()
+}
+
+/// 进程 FD 健康快照（`proc_pidinfo` 一次取列表，仅对 socket fd 读 socket 状态）。
+struct ProcessFDHealth: Sendable {
+    let openFDs: Int
+    let tcpSockets: Int
+    let closeWaitSockets: Int
+    /// socket 类型 fd 总数（proc_pidfdinfo 查询基数）。
+    let socketFDs: Int
+    /// proc_pidfdinfo 查询失败数；等于 socketFDs 时 CLOSE_WAIT 统计无效。
+    let socketInfoFailures: Int
+}
+
 /// 扩展侧的诊断日志。
 ///
 /// 合并后三路流量走同一条 flow，出问题时 unified log 里几乎看不到 NSLog
@@ -263,6 +284,30 @@ enum Diag {
         queue.sync { flushLocked() }
     }
 
+    // MARK: - 分协议链路指标
+
+    private static let linkMetricsLock = NSLock()
+    nonisolated(unsafe) private static var linkMetricsSources: [String: @Sendable () -> ProtocolLinkMetrics] = [:]
+
+    /// 协议模块注册自己的线程安全计数读取器；周期采样只读取快照，不进入协议内部。
+    static func registerLinkMetricsSource(_ name: String,
+                                          _ provider: @escaping @Sendable () -> ProtocolLinkMetrics) {
+        linkMetricsLock.lock()
+        linkMetricsSources[name] = provider
+        linkMetricsLock.unlock()
+    }
+
+    static func linkMetricsSnapshot() -> [String: ProtocolLinkMetrics] {
+        linkMetricsLock.lock()
+        let sources = linkMetricsSources
+        linkMetricsLock.unlock()
+        var snapshot: [String: ProtocolLinkMetrics] = [:]
+        for (name, provider) in sources {
+            snapshot[name] = provider()
+        }
+        return snapshot
+    }
+
     /// 统计当前进程打开的 FD 数量（供 state.json 长期监测 FD 泄漏，沙箱安全、无文件系统访问）。
     static func openFDCount() -> Int {
         var rl = rlimit()
@@ -278,6 +323,253 @@ enum Diag {
             }
         }
         return count
+    }
+
+    // MARK: - 进程 FD 与分协议链路周期采样
+
+    private static let healthQueue = DispatchQueue(label: "com.alick.flame.diag.health", qos: .utility)
+    private static let resourceSampleInterval: TimeInterval = 15
+    private static let closeWaitWarnThreshold = 16
+    private static let fdAbsoluteWarnThreshold = 1024
+    private static let fdGrowthWarnThreshold = 512
+    private static let protocolReconnectWarnPerMinute = 30.0
+    private static let protocolFailureWarnThreshold = 8
+
+    private static let healthLock = NSLock()
+    nonisolated(unsafe) private static var lastResourceHealth: [String: Any]?
+
+    // 以下状态只在 healthQueue 上读写。
+    nonisolated(unsafe) private static var resourceMonitor: DispatchSourceTimer?
+    nonisolated(unsafe) private static var healthBaselineFDs: Int?
+    nonisolated(unsafe) private static var healthLastSampleAt: Date?
+    nonisolated(unsafe) private static var healthLastReconnects: [String: Int] = [:]
+    nonisolated(unsafe) private static var healthTickCount = 0
+    nonisolated(unsafe) private static var healthFDAlert = false
+    nonisolated(unsafe) private static var healthCloseWaitAlert = false
+    nonisolated(unsafe) private static var healthFDInfoAlert = false
+    nonisolated(unsafe) private static var healthReconnectAlert: Set<String> = []
+    nonisolated(unsafe) private static var healthFailureAlert: Set<String> = []
+
+    /// 拉起周期采样（幂等）。调用点是隧道启动阶段的一次性入口 `PhysicalPath.start()`。
+    static func startResourceMonitor() {
+        healthLock.lock()
+        if resourceMonitor != nil {
+            healthLock.unlock()
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: healthQueue)
+        timer.schedule(deadline: .now() + resourceSampleInterval,
+                       repeating: resourceSampleInterval, leeway: .seconds(2))
+        timer.setEventHandler { sampleResourceHealth() }
+        resourceMonitor = timer
+        healthLock.unlock()
+        timer.resume()
+    }
+
+    /// 最近一次采样的结构化快照（供诊断面板/自检读取）。
+    static func resourceHealthSnapshot() -> [String: Any]? {
+        healthLock.lock(); defer { healthLock.unlock() }
+        return lastResourceHealth
+    }
+
+    private static func sampleResourceHealth() {
+        let now = Date()
+        let fdHealth = sampleProcessFDs()
+        let protocolMetrics = linkMetricsSnapshot()
+        let previousSampleAt = healthLastSampleAt
+        let interval = max(1.0, now.timeIntervalSince(previousSampleAt ?? now.addingTimeInterval(-resourceSampleInterval)))
+        healthLastSampleAt = now
+        healthTickCount += 1
+
+        let baseline = healthBaselineFDs ?? fdHealth?.openFDs
+        healthBaselineFDs = baseline
+
+        var reconnectRates: [String: Double] = [:]
+        for (name, metrics) in protocolMetrics {
+            let previous = healthLastReconnects[name] ?? metrics.reconnectCount
+            let delta = max(0, metrics.reconnectCount - previous)
+            reconnectRates[name] = Double(delta) * 60.0 / interval
+            healthLastReconnects[name] = metrics.reconnectCount
+        }
+        healthLastReconnects = healthLastReconnects.filter { protocolMetrics[$0.key] != nil }
+
+        var snapshot: [String: Any] = [
+            "sampledAt": now.timeIntervalSince1970,
+            "openFDs": fdHealth?.openFDs ?? -1,
+            "tcpSockets": fdHealth?.tcpSockets ?? -1,
+            "closeWait": fdHealth?.closeWaitSockets ?? -1,
+            "socketFDs": fdHealth?.socketFDs ?? -1,
+            "socketInfoFailures": fdHealth?.socketInfoFailures ?? -1,
+            "baselineFDs": baseline ?? -1,
+        ]
+        var protocols: [String: [String: Any]] = [:]
+        for (name, metrics) in protocolMetrics {
+            protocols[name] = [
+                "active": metrics.activeConnections,
+                "reconnectsPerMinute": reconnectRates[name] ?? 0,
+                "inFlight": metrics.inFlight,
+                "consecutiveFailures": metrics.consecutiveFailures,
+            ]
+        }
+        snapshot["protocols"] = protocols
+        healthLock.lock()
+        lastResourceHealth = snapshot
+        healthLock.unlock()
+
+        evaluateFDAlerts(fdHealth: fdHealth, baseline: baseline)
+        evaluateProtocolAlerts(protocolMetrics: protocolMetrics, rates: reconnectRates)
+
+        if healthTickCount % 4 == 0 {
+            var parts = ["health_snapshot"]
+            if let fdHealth {
+                parts.append("open_fds=\(fdHealth.openFDs)")
+                parts.append("tcp_sockets=\(fdHealth.tcpSockets)")
+                parts.append("close_wait=\(fdHealth.closeWaitSockets)")
+                if fdHealth.socketInfoFailures > 0 {
+                    parts.append("fdinfo_failures=\(fdHealth.socketInfoFailures)/\(fdHealth.socketFDs)")
+                }
+            } else {
+                parts.append("proc_fd_unavailable=1")
+            }
+            let protoSummary = protocolMetrics.keys.sorted().map { name -> String in
+                let m = protocolMetrics[name] ?? .zero
+                let rate = reconnectRates[name] ?? 0
+                return "\(name):active=\(m.activeConnections),reconnect_per_min=\(String(format: "%.1f", rate)),"
+                    + "in_flight=\(m.inFlight),failures=\(m.consecutiveFailures)"
+            }
+            if !protoSummary.isEmpty {
+                parts.append("protocols=[" + protoSummary.joined(separator: "; ") + "]")
+            }
+            Diag.log(.info, "health", parts.joined(separator: " "))
+        }
+    }
+
+    private static func evaluateFDAlerts(fdHealth: ProcessFDHealth?, baseline: Int?) {
+        guard let fdHealth else { return }
+        // proc_pidfdinfo 全部失败时 tcp/close_wait 统计为假零，必须显式告警，
+        // 不能呈现为「无 CLOSE_WAIT」的健康状态。
+        let fdInfoDegraded = fdHealth.socketFDs > 0
+            && fdHealth.socketInfoFailures == fdHealth.socketFDs
+        if fdInfoDegraded {
+            let message = "resource_alert kind=fdinfo_unavailable socket_fds=\(fdHealth.socketFDs)"
+                + " open_fds=\(fdHealth.openFDs)"
+            if !healthFDInfoAlert {
+                EventLog.record(category: "health", severity: "warning",
+                                title: "FD socket 状态采样失效", detail: message)
+            }
+            healthFDInfoAlert = true
+            Diag.logRateLimited(.warning, "health", key: "health.fdinfo", window: 60, message)
+        } else if healthFDInfoAlert {
+            healthFDInfoAlert = false
+            Diag.log(.notify, "health", "resource_recovered kind=fdinfo_unavailable"
+                     + " socket_fds=\(fdHealth.socketFDs)"
+                     + " fdinfo_failures=\(fdHealth.socketInfoFailures)")
+        }
+        let fdThreshold = max(fdAbsoluteWarnThreshold, (baseline ?? 0) + fdGrowthWarnThreshold)
+        if fdHealth.openFDs > fdThreshold {
+            let message = "resource_alert kind=fd open_fds=\(fdHealth.openFDs) threshold=\(fdThreshold)"
+                + " baseline=\(baseline ?? 0) tcp_sockets=\(fdHealth.tcpSockets)"
+                + " close_wait=\(fdHealth.closeWaitSockets)"
+            if !healthFDAlert {
+                EventLog.record(category: "health", severity: "warning", title: "进程 FD 数超阈值", detail: message)
+            }
+            healthFDAlert = true
+            Diag.logRateLimited(.warning, "health", key: "health.fd", window: 60, message)
+        } else if healthFDAlert {
+            healthFDAlert = false
+            Diag.log(.notify, "health", "resource_recovered kind=fd open_fds=\(fdHealth.openFDs) threshold=\(fdThreshold)")
+        }
+
+        if fdHealth.closeWaitSockets > closeWaitWarnThreshold {
+            let message = "resource_alert kind=close_wait close_wait=\(fdHealth.closeWaitSockets)"
+                + " threshold=\(closeWaitWarnThreshold) open_fds=\(fdHealth.openFDs)"
+                + " tcp_sockets=\(fdHealth.tcpSockets)"
+            if !healthCloseWaitAlert {
+                EventLog.record(category: "health", severity: "warning", title: "CLOSE_WAIT 连接数超阈值", detail: message)
+            }
+            healthCloseWaitAlert = true
+            Diag.logRateLimited(.warning, "health", key: "health.close_wait", window: 60, message)
+        } else if healthCloseWaitAlert {
+            healthCloseWaitAlert = false
+            Diag.log(.notify, "health", "resource_recovered kind=close_wait close_wait=\(fdHealth.closeWaitSockets)")
+        }
+    }
+
+    private static func evaluateProtocolAlerts(protocolMetrics: [String: ProtocolLinkMetrics],
+                                               rates: [String: Double]) {
+        for (name, metrics) in protocolMetrics {
+            let rate = rates[name] ?? 0
+            if rate >= protocolReconnectWarnPerMinute {
+                let message = "protocol_alert protocol=\(name) kind=reconnect active=\(metrics.activeConnections)"
+                    + " reconnect_per_min=\(String(format: "%.1f", rate)) in_flight=\(metrics.inFlight)"
+                    + " consecutive_failures=\(metrics.consecutiveFailures)"
+                if healthReconnectAlert.insert(name).inserted {
+                    EventLog.record(category: "health", severity: "warning",
+                                    title: "协议重连频率超阈值", detail: message)
+                }
+                Diag.logRateLimited(.warning, "health", key: "health.reconnect.\(name)", window: 60, message)
+            } else if healthReconnectAlert.remove(name) != nil {
+                Diag.log(.notify, "health", "protocol_recovered protocol=\(name) kind=reconnect"
+                         + " reconnect_per_min=\(String(format: "%.1f", rate))")
+            }
+
+            if metrics.consecutiveFailures >= protocolFailureWarnThreshold {
+                let message = "protocol_alert protocol=\(name) kind=failures active=\(metrics.activeConnections)"
+                    + " consecutive_failures=\(metrics.consecutiveFailures) in_flight=\(metrics.inFlight)"
+                if healthFailureAlert.insert(name).inserted {
+                    EventLog.record(category: "health", severity: "warning",
+                                    title: "协议连续失败次数超阈值", detail: message)
+                }
+                Diag.logRateLimited(.warning, "health", key: "health.failures.\(name)", window: 60, message)
+            } else if healthFailureAlert.remove(name) != nil {
+                Diag.log(.notify, "health", "protocol_recovered protocol=\(name) kind=failures"
+                         + " consecutive_failures=\(metrics.consecutiveFailures)")
+            }
+        }
+        let present = Set(protocolMetrics.keys)
+        healthReconnectAlert.formIntersection(present)
+        healthFailureAlert.formIntersection(present)
+    }
+
+    /// 一次 `proc_pidinfo` 取 FD 列表；只对 socket 类型 fd 查 `PROC_PIDFDSOCKETINFO` 统计 TCP 状态。
+    private static func sampleProcessFDs() -> ProcessFDHealth? {
+        let pid = getpid()
+        let listSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard listSize > 0 else { return nil }
+        let capacity = Int(listSize) / MemoryLayout<proc_fdinfo>.stride + 8
+        var infos = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+        let filled = infos.withUnsafeMutableBytes { raw -> Int32 in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+        }
+        guard filled > 0 else { return nil }
+        let count = min(capacity, Int(filled) / MemoryLayout<proc_fdinfo>.stride)
+        var tcpSockets = 0
+        var closeWait = 0
+        var socketFDs = 0
+        var socketInfoFailures = 0
+        for index in 0..<count {
+            let fdInfo = infos[index]
+            guard fdInfo.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
+            socketFDs += 1
+            var socketInfo = socket_fdinfo()
+            let size = withUnsafeMutablePointer(to: &socketInfo) { pointer in
+                proc_pidfdinfo(pid, fdInfo.proc_fd, PROC_PIDFDSOCKETINFO, pointer,
+                               Int32(MemoryLayout<socket_fdinfo>.size))
+            }
+            guard size > 0 else {
+                socketInfoFailures += 1
+                continue
+            }
+            guard socketInfo.psi.soi_kind == SOCKINFO_TCP else { continue }
+            tcpSockets += 1
+            if socketInfo.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S__CLOSE_WAIT {
+                closeWait += 1
+            }
+        }
+        return ProcessFDHealth(openFDs: count, tcpSockets: tcpSockets,
+                               closeWaitSockets: closeWait,
+                               socketFDs: socketFDs,
+                               socketInfoFailures: socketInfoFailures)
     }
 
     /// 启动时检测上次进程是否未走正常 `stopTunnel`（疑似崩溃/SIGKILL/Jetsam），并写入本次运行标记。

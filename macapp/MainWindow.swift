@@ -106,7 +106,6 @@ enum MainSection: String, CaseIterable, Identifiable {
 @MainActor
 final class MainWindowState: ObservableObject {
     @Published var selection: MainSection = .overview
-    @Published var isSidebarCollapsed: Bool = false
 }
 
 /// 主窗口控制器：纯 AppKit `NSWindow` + `NSSplitViewController`，
@@ -155,12 +154,10 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
     private var didSetInitialSidebarWidth = false
     private var toolbarKVO: NSKeyValueObservation?
     private var toolbarCancellables = Set<AnyCancellable>()
-    private var windowCancellables = Set<AnyCancellable>()
     private var selectionCancellable: AnyCancellable?
     private nonisolated(unsafe) var preCommitObserver: CFRunLoopObserver?
     private var needsSidebarToolbarSync = false
     private var isUpdatingToolbarItems = false
-    private var sidebarToggleHostView: NSHostingView<SidebarTitlebarToggleButton>?
     private lazy var fallbackToolbar: NSToolbar = {
         let tb = NSToolbar(identifier: "FlameFallbackToolbar")
         tb.delegate = self
@@ -235,78 +232,8 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
                 splitView.setPosition(210, ofDividerAt: 0)
             }
             installToolbarTracking()
-            installTitlebarSidebarToggleButton()
         }
         ensureSidebarToolbarItems()
-        updateSidebarToggleButtonPosition()
-    }
-
-    override func viewDidLayout() {
-        super.viewDidLayout()
-        updateSidebarToggleButtonPosition()
-    }
-
-    override func splitViewDidResizeSubviews(_ notification: Notification) {
-        super.splitViewDidResizeSubviews(notification)
-        updateSidebarToggleButtonPosition()
-    }
-
-    /// 将侧边栏切换按钮直接挂在系统标题栏容器（`NSTitlebarView`）里，脱离 SwiftUI `HostingToolbar` 管理：
-    /// 切到带 `.searchable` 的表格页（规则 / 请求 / 日志）时，SwiftUI 重建工具栏不会移除或重建该按钮，
-    /// 彻底消除切页时的闪动与 Liquid Glass 图标缩放动画。
-    private func installTitlebarSidebarToggleButton() {
-        guard sidebarToggleHostView == nil,
-              let window = view.window,
-              let closeButton = window.standardWindowButton(.closeButton),
-              let titlebarView = closeButton.superview else { return }
-
-        let host = NSHostingView(rootView: SidebarTitlebarToggleButton { [weak self] in
-            self?.toggleSidebar(nil)
-        })
-        host.translatesAutoresizingMaskIntoConstraints = true
-        host.autoresizingMask = []
-        titlebarView.addSubview(host)
-        sidebarToggleHostView = host
-        updateSidebarToggleButtonPosition()
-    }
-
-    private func updateSidebarToggleButtonPosition(fullScreenOverride: Bool? = nil) {
-        guard let host = sidebarToggleHostView,
-              let window = view.window,
-              let closeButton = window.standardWindowButton(.closeButton),
-              let zoomButton = window.standardWindowButton(.zoomButton),
-              let titlebarView = closeButton.superview else { return }
-
-        let isCollapsed = splitViewItems.first?.isCollapsed ?? false
-        if state.isSidebarCollapsed != isCollapsed {
-            state.isSidebarCollapsed = isCollapsed
-        }
-
-        let isFullScreen = fullScreenOverride ?? window.styleMask.contains(.fullScreen)
-        let buttonSize: CGFloat = 38
-        let minX: CGFloat = isFullScreen ? 12 : (zoomButton.frame.maxX + 10)
-        let targetX: CGFloat
-        if isCollapsed {
-            // 全屏状态下红绿灯不在工具栏左侧占位，工具栏的 40pt 透明 `.navigation` 占位从最左端开始；
-            // 若继续按 `zoomButton.frame.maxX + 12` 定位，按钮会右偏并覆盖页面标题。
-            targetX = isFullScreen ? 12 : (zoomButton.frame.maxX + 12)
-        } else {
-            let sidebarWidth = splitView.arrangedSubviews.first?.frame.width ?? 210
-            targetX = max(minX, sidebarWidth - buttonSize - 8)
-        }
-        let targetY: CGFloat
-        if isFullScreen && titlebarView.bounds.height > 0 {
-            targetY = round(titlebarView.bounds.midY - buttonSize / 2)
-        } else {
-            targetY = round(closeButton.frame.midY - buttonSize / 2)
-        }
-        let newFrame = NSRect(x: round(targetX), y: targetY, width: buttonSize, height: buttonSize)
-        if host.frame != newFrame {
-            host.frame = newFrame
-        }
-        if host.superview !== titlebarView {
-            titlebarView.addSubview(host)
-        }
     }
 
     /// 监听窗口 `toolbar` 的创建与项变更：
@@ -357,37 +284,6 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
             .sink { [weak self] _ in
                 self?.scheduleSidebarToolbarSync()
             }
-
-        windowCancellables.removeAll()
-        NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification, object: window)
-            .sink { [weak self] _ in
-                self?.updateSidebarToggleButtonPosition(fullScreenOverride: true)
-            }
-            .store(in: &windowCancellables)
-
-        NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification, object: window)
-            .sink { [weak self] _ in
-                self?.updateSidebarToggleButtonPosition(fullScreenOverride: true)
-                DispatchQueue.main.async { [weak self] in
-                    self?.updateSidebarToggleButtonPosition()
-                }
-            }
-            .store(in: &windowCancellables)
-
-        NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification, object: window)
-            .sink { [weak self] _ in
-                self?.updateSidebarToggleButtonPosition(fullScreenOverride: false)
-            }
-            .store(in: &windowCancellables)
-
-        NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification, object: window)
-            .sink { [weak self] _ in
-                self?.updateSidebarToggleButtonPosition(fullScreenOverride: false)
-                DispatchQueue.main.async { [weak self] in
-                    self?.updateSidebarToggleButtonPosition()
-                }
-            }
-            .store(in: &windowCancellables)
     }
 
     private func scheduleSidebarToolbarSync() {
@@ -435,15 +331,18 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
 
         guard let toolbar = window.toolbar else { return }
         let ids = toolbar.items.map(\.itemIdentifier)
-        if ids.first == .sidebarTrackingSeparator && !ids.contains(.toggleSidebar) {
+        if ids.count >= 3,
+           ids[0] == .flexibleSpace,
+           ids[1] == .toggleSidebar,
+           ids[2] == .sidebarTrackingSeparator {
             return
         }
 
         isUpdatingToolbarItems = true
         defer { isUpdatingToolbarItems = false }
 
-        // 侧边栏切换按钮已独立挂载在标题栏容器，工具栏只需在 0 位保留不可见的
-        // `.sidebarTrackingSeparator`，让系统把右侧标题栏与分割线精确对齐。
+        // 使用 AppKit 原生 `[.flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator]`：
+        // 系统自动处理普通/全屏定位、红绿灯避让以及侧边栏展开/收起时的标题平滑推挤，无需手画按钮或占位项。
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             ctx.allowsImplicitAnimation = false
@@ -460,17 +359,20 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
                 }
             }
             toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: 0)
+            toolbar.insertItem(withItemIdentifier: .toggleSidebar, at: 0)
+            toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 0)
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
         }
     }
 
     // MARK: - NSToolbarDelegate（无 SwiftUI .toolbar 页面的兜底工具栏）
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarTrackingSeparator]
+        [.flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarTrackingSeparator]
+        [.flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator]
     }
 
     func toolbar(
@@ -486,36 +388,6 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
             )
         }
         return nil
-    }
-}
-
-/// 独立挂载在系统标题栏容器中的侧边栏切换按钮：外观与原生 Liquid Glass 圆形工具栏按钮一致，
-/// 且完全不受 SwiftUI `HostingToolbar` 切页重建影响。
-private struct SidebarTitlebarToggleButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        if #available(macOS 26.0, *) {
-            Button(action: action) {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 16, weight: .regular))
-                    .foregroundStyle(.primary)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .circle)
-            .frame(width: 36, height: 36)
-            .help("显示或隐藏边栏")
-        } else {
-            Button(action: action) {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 16, weight: .regular))
-                    .frame(width: 32, height: 32)
-            }
-            .buttonStyle(.borderless)
-            .help("显示或隐藏边栏")
-        }
     }
 }
 
@@ -744,22 +616,6 @@ struct MainDetailView: View {
     /// 每页专属的右上角按钮：直接放进系统工具栏
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        if state.isSidebarCollapsed {
-            if #available(macOS 26.0, *) {
-                ToolbarItem(placement: .navigation) {
-                    Color.clear
-                        .frame(width: 40, height: 1)
-                        .accessibilityHidden(true)
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .navigation) {
-                    Color.clear
-                        .frame(width: 40, height: 1)
-                        .accessibilityHidden(true)
-                }
-            }
-        }
         switch selection {
         case .overview:
             ToolbarItem(placement: .primaryAction) {

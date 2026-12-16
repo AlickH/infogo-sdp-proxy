@@ -14,12 +14,6 @@ if [ ! -x "$SING_BOX_BIN" ]; then
 fi
 ROOT="$PWD"
 D="$ROOT/build/tuic-selftest"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
-if [ ! -f "$FW/SDPTransport" ]; then
-    echo "缺少 SDPTransport：$FW" >&2
-    exit 1
-fi
 mkdir -p "$D"
 
 WORK="$(mktemp -d)"
@@ -76,10 +70,6 @@ done
 
 # ── 编译探针（SwiftQUIC + 两种 TUIC 栈 + 测试主程序）────────────────────
 echo "==> 编译 TUIC 探针"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-printf '#import "QUICTLSBridge.h"\n' > "$D/bridge.h"
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -100,7 +90,6 @@ extension ProxyDialer {
 }
 EOF
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
-    -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
@@ -115,10 +104,9 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/TUICUDPSelfTest.swift \
-    "$D/QUICTLSBridge.o" \
-    -F "$FWDIR" -framework SDPTransport -framework Foundation \
-    -framework Network -framework Security -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
+      -framework Foundation \
+    -framework Network -framework Security  \
+     ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$D/probe"
 
 for stack in swift network; do
     TUIC_TEST_UUID="$UUID" TUIC_TEST_STACK="$stack" \

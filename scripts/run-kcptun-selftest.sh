@@ -172,7 +172,7 @@ xcrun swiftc -O -swift-version 6 -D SHADOWTLS_DISABLED -D RESTLS_JLS_DISABLED \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift ne/Proxy/Core/Blake3.swift \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
     Tools/KCPTunSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \

@@ -35,6 +35,34 @@ struct MITMHostList {
     /// 按书写顺序保存。匹配时逐条比对，命中即返回。
     let entries: [Entry]
 
+    /// 内置系统证书固定域：macOS trustd 对这些域名有 root AnchorSHA256
+    /// 固定策略，MITM 现场签发的证书必被拒连（-9807）。默认排除解密。
+    ///
+    /// 用户对具体主机写了精确规则（无通配符、端口匹配）时以用户规则为准；
+    /// 用户的宽通配（如 `*.itunes.apple.com`）不算精确规则，不得盖过本默认
+    /// 排除——正是这类通配把 App Store 链路打成了白屏。
+    static let builtinPinnedHosts: Set<String> = [
+        "bag.itunes.apple.com",
+        "init.itunes.apple.com",
+        "sandbox.itunes.apple.com",
+    ]
+
+    /// 精确命中某主机的第一条用户规则（端口口径与 decision() 一致；
+    /// port 为 nil 表示端口无关判定）。仅对内置固定域的覆盖裁决使用。
+    private func firstExactEntry(host name: String, port: UInt16?) -> Entry? {
+        for entry in entries where entry.pattern == name {
+            if let port {
+                if entry.port == nil {
+                    if port != 443 { continue }
+                } else if entry.port != 0, entry.port != port {
+                    continue
+                }
+            }
+            return entry
+        }
+        return nil
+    }
+
     /// 编译失败的行。**不静默丢弃**：一条写错的正则/通配符会让用户的排除
     /// 失效，而这正是最危险的方向（本来不想解密的域名被解密）。
     let invalid: [String]
@@ -73,6 +101,10 @@ struct MITMHostList {
     /// 假 IP、是否剥 ECH，端口在 TLS 建连时才知道。
     func shouldInterceptAnyPort(host: String) -> Bool {
         let name = Self.normalize(host)
+        if Self.builtinPinnedHosts.contains(name) {
+            guard let exact = firstExactEntry(host: name, port: nil) else { return false }
+            return !exact.excluded
+        }
         for entry in entries {
             if Self.patternMatches(entry.pattern, host: name) {
                 return !entry.excluded
@@ -84,6 +116,12 @@ struct MITMHostList {
     /// 命中的那一条；用于日志。`nil` 表示没有命中任何条目。
     func decision(host: String, port: UInt16) -> Entry? {
         let name = Self.normalize(host)
+        if Self.builtinPinnedHosts.contains(name) {
+            if let exact = firstExactEntry(host: name, port: port) {
+                return exact
+            }
+            return Entry(raw: "-\(name)", pattern: name, port: nil, excluded: true)
+        }
         for entry in entries {
             guard let entryPort = entry.port else {
                 // 裸主机名默认只作用于 443。其它端口要显式写出来：TLS 在

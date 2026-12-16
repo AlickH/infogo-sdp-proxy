@@ -15,8 +15,10 @@ extension ByteStream {
 
 /// 直连 TCP 流
 final class SocketStream: ByteStream {
-    let conn: NWConnection
-    init(conn: NWConnection) { self.conn = conn }
+    let conn: ManagedNWConnection
+    init(conn: ManagedNWConnection) { self.conn = conn }
+    /// 本地代理监听器交出的连接由系统创建，这里统一交给生命周期封装持有。
+    convenience init(conn: NWConnection) { self.init(conn: ManagedNWConnection(conn)) }
 
     func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -48,7 +50,7 @@ final class SocketStream: ByteStream {
         }
     }
 
-    func cancel() { conn.cancel() }
+    func cancel() { conn.close() }
 }
 
 extension Tunnel: ByteStream {}
@@ -57,27 +59,41 @@ extension Tunnel: ByteStream {}
 func dialDirect(host: String, port: UInt16, timeout: TimeInterval = 10) async throws -> ByteStream {
     let ip = PublicDNS.resolveIPv4(host) ?? (PublicDNS.isIPv4(host) ? host : nil)
     guard let target = ip else { throw GatewayError.connect("域名解析失败: \(host)") }
-    let conn = NWConnection(host: NWEndpoint.Host(target),
-                            port: NWEndpoint.Port(rawValue: port)!,
-                            using: .tcp)
-    try await waitForReady(conn, timeout: timeout)
+    let conn = ManagedNWConnection(host: NWEndpoint.Host(target),
+                                   port: NWEndpoint.Port(rawValue: port)!,
+                                   using: .tcp)
+    do {
+        try await waitForReady(conn, timeout: timeout)
+    } catch {
+        conn.close()
+        throw error
+    }
     return SocketStream(conn: conn)
 }
 
-func waitForReady(_ conn: NWConnection, timeout: TimeInterval) async throws {
+func waitForReady(_ conn: ManagedNWConnection, timeout: TimeInterval) async throws {
     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-        let once = ResumeOnce()
-        conn.stateUpdateHandler = { state in
+        let once = OnceFlag()
+        conn.stateUpdateHandler = { [weak conn] state in
+            guard let conn else { return }
             switch state {
-            case .ready: once.run { cont.resume() }
-            case .failed(let e): once.run { cont.resume(throwing: GatewayError.connect(e.localizedDescription)) }
-            case .cancelled: once.run { cont.resume(throwing: GatewayError.connect("已取消")) }
+            case .ready:
+                conn.stateUpdateHandler = nil
+                if once.fire() { cont.resume() }
+            case .failed(let e):
+                conn.close()
+                if once.fire() { cont.resume(throwing: GatewayError.connect(e.localizedDescription)) }
+            case .cancelled:
+                if once.fire() { cont.resume(throwing: GatewayError.connect("已取消")) }
             default: break
             }
         }
         conn.start(queue: .global())
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-            once.run { cont.resume(throwing: GatewayError.connect("超时")) }
+            if once.fire() {
+                conn.close()
+                cont.resume(throwing: GatewayError.connect("超时"))
+            }
         }
     }
 }

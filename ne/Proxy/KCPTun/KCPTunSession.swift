@@ -11,7 +11,7 @@ final class KCPTunSession: @unchecked Sendable {
     private let crypt: KCPTunBlockCrypt
     private let kcp: ETKCP
 
-    private var connection: NWConnection?
+    private var connection: ManagedNWConnection?
     private var timer: DispatchSourceTimer?
     private var pendingDatagrams: [Data] = []
     private var ready = false
@@ -68,11 +68,12 @@ final class KCPTunSession: @unchecked Sendable {
         }
         let params = NWParameters.udp
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: options.host)
-        let conn = NWConnection(host: NWEndpoint.Host(options.host), port: port,
-                                using: params)
+        let conn = ManagedNWConnection(host: NWEndpoint.Host(options.host), port: port,
+                                       using: params)
         connection = conn
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
+            _ = conn
             switch state {
             case .ready:
                 self.queue.async { self.activate() }
@@ -142,7 +143,7 @@ final class KCPTunSession: @unchecked Sendable {
         stopped = true
         timer?.cancel()
         timer = nil
-        connection?.cancel()
+        connection?.close()
         connection = nil
         if !handshakeFinished {
             let callback = handshake

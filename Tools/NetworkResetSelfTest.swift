@@ -29,7 +29,8 @@ struct NetworkResetSelfTest {
         check(fired == 1, "burst of 5 triggers within 2s coalesced to 1")
         check(debouncer.shouldTrigger(now: 1002.1), "trigger after 2s window allowed")
 
-        // 2. NativeRelay.cancelAllProxyRelays cancels proxy relays, preserves direct relays
+        // 2. NativeRelay: 网络复位调用链 StreamProxyEngine.resetForNetworkChange() -> cancelAllRelays()，
+        //    同时取消代理与直连中继；cancelAllProxyRelays() 保留为只取消代理的兼容接口。
         let q = DispatchQueue(label: "test.net.reset.relay")
         var svD: [Int32] = [0, 0]
         var svP: [Int32] = [0, 0]
@@ -43,12 +44,29 @@ struct NetworkResetSelfTest {
         NativeRelay.retain(rP)
         let n = NativeRelay.cancelAllProxyRelays()
         q.sync {}
-        check(n == 1 && sP.cancelled && !sD.cancelled, "cancelAllProxyRelays cancelled proxy relay only")
+        check(n == 1 && sP.cancelled && !sD.cancelled, "cancelAllProxyRelays compatibility: proxy relay only")
         rD.cancel()
         q.sync {}
         close(svD[1]); close(svP[1])
 
-        // 3. ProxyStreamRelay.cancelAllProxyRelays
+        var svD2: [Int32] = [0, 0]
+        var svP2: [Int32] = [0, 0]
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, &svD2) == 0, "socketpair direct 2")
+        check(socketpair(AF_UNIX, SOCK_STREAM, 0, &svP2) == 0, "socketpair proxy 2")
+        let sD2 = MockStream()
+        let sP2 = MockStream()
+        let rD2 = NativeRelay(fd: svD2[0], stream: sD2, queue: q, isProxy: false)
+        let rP2 = NativeRelay(fd: svP2[0], stream: sP2, queue: q, isProxy: true, groupName: "G2", policyName: "N2")
+        NativeRelay.retain(rD2)
+        NativeRelay.retain(rP2)
+        let resetCount = NativeRelay.cancelAllRelays()
+        q.sync {}
+        check(resetCount == 2 && sD2.cancelled && sP2.cancelled,
+              "cancelAllRelays (network reset) cancelled both proxy and direct relays")
+        close(svD2[1]); close(svP2[1])
+
+        // 3. ProxyStreamRelay: 兼容接口只取消代理；网络复位调用链
+        //    StreamProxyEngine.resetForNetworkChange() -> cancelAllRelays() 取消代理与直连。
         let pDirectA = MockStream()
         let pDirectB = MockStream()
         let pProxyA = MockStream()
@@ -60,10 +78,26 @@ struct NetworkResetSelfTest {
         q.sync {}
         let pn = ProxyStreamRelay.cancelAllProxyRelays()
         q.sync {}
-        check(pn == 1 && pProxyA.cancelled && !pDirectA.cancelled, "ProxyStreamRelay.cancelAllProxyRelays cancelled proxy relay only")
+        check(pn == 1 && pProxyA.cancelled && !pDirectA.cancelled,
+              "ProxyStreamRelay.cancelAllProxyRelays compatibility: proxy relay only")
         let evictOK = ProxyStreamRelay.evictMostIdle(minIdleSeconds: 0)
         q.sync {}
         check(evictOK && pDirectA.cancelled, "ProxyStreamRelay.evictMostIdle evicted active relay")
+
+        let pDirectC = MockStream()
+        let pDirectD = MockStream()
+        let pProxyC = MockStream()
+        let pProxyD = MockStream()
+        let prD2 = ProxyStreamRelay(pDirectC, pDirectD, isProxy: false, queue: q)
+        let prP2 = ProxyStreamRelay(pProxyC, pProxyD, isProxy: true, groupName: "G3", policyName: "N3", queue: q)
+        prD2.start {}
+        prP2.start {}
+        q.sync {}
+        let pAll = ProxyStreamRelay.cancelAllRelays()
+        q.sync {}
+        check(pAll == 2 && pDirectC.cancelled && pDirectD.cancelled
+              && pProxyC.cancelled && pProxyD.cancelled,
+              "ProxyStreamRelay.cancelAllRelays (network reset) cancelled both proxy and direct relays")
 
         // 4. ET5: TunnelEngine existential dispatch for resetForNetworkChange()
         final class MockL3Engine: TunnelEngine {

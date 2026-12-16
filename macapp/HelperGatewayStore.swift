@@ -1,7 +1,124 @@
 import Foundation
 import AppKit
 import Combine
+import Darwin
 import FlameShared
+
+/// 动态探测当前宿主机上的虚拟网桥/虚拟网卡子网（`bridge*` / `vnic*` / `vmnet*`）。
+///
+/// 不硬编码特定虚拟化软件的默认网段（如 10.211.55.0/24 或 192.168.64.0/24），
+/// 通过 POSIX `getifaddrs()` 实时枚举 UP 状态接口的 IPv4 与子网掩码（带 5 秒缓存），
+/// 在 App Sandbox 内且无需开启 Helper / 旁路由即可通用识别 Parallels、VMware、UTM、
+/// Apple Virtualization、Tart、Lima/Colima 等共享网络虚拟机流量。
+enum VirtualBridgeDetector {
+    struct Subnet: Equatable, Sendable {
+        let interface: String
+        let hostIP: String
+        let hostIPv4: UInt32
+        let netmask: UInt32
+    }
+
+    static let defaultVMSymbol = "macwindow.on.rectangle"
+
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var cachedSubnets: [Subnet] = []
+        var lastRefresh: TimeInterval = 0
+    }
+
+    private static let cache = Cache()
+    private static let cacheTTL: TimeInterval = 5
+
+    static func currentSubnets() -> [Subnet] {
+        let now = Date().timeIntervalSince1970
+        cache.lock.lock()
+        if now - cache.lastRefresh < cacheTTL {
+            let snap = cache.cachedSubnets
+            cache.lock.unlock()
+            return snap
+        }
+        cache.lock.unlock()
+
+        let fresh = scanInterfaces()
+        cache.lock.lock()
+        cache.cachedSubnets = fresh
+        cache.lastRefresh = now
+        cache.lock.unlock()
+        return fresh
+    }
+
+    /// 宿主机在各虚拟网桥接口上自身的 IPv4 集合（不能被误判为外部虚拟机）。
+    static func hostIPs() -> Set<String> {
+        Set(currentSubnets().map(\.hostIP))
+    }
+
+    /// 判断给定 IPv4 是否落在任一本机虚拟网桥子网内且不等于宿主机接口 IP。
+    static func match(ip: String) -> (interface: String, displayName: String, symbol: String)? {
+        guard let ipVal = parseIPv4(ip) else { return nil }
+        let subnets = currentSubnets()
+        guard !subnets.isEmpty else { return nil }
+        for subnet in subnets {
+            if ipVal == subnet.hostIPv4 { return nil }
+        }
+        for subnet in subnets {
+            if (ipVal & subnet.netmask) == (subnet.hostIPv4 & subnet.netmask) {
+                return (subnet.interface, "虚拟机 · \(ip)", defaultVMSymbol)
+            }
+        }
+        return nil
+    }
+
+    static func parseIPv4(_ s: String) -> UInt32? {
+        let parts = s.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var v: UInt32 = 0
+        for p in parts {
+            guard let b = UInt32(p), b <= 255 else { return nil }
+            v = (v << 8) | b
+        }
+        return v
+    }
+
+    private static func isVirtualBridgeInterface(_ name: String) -> Bool {
+        name.hasPrefix("bridge") || name.hasPrefix("vnic") || name.hasPrefix("vmnet")
+    }
+
+    private static func scanInterfaces() -> [Subnet] {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return [] }
+        defer { freeifaddrs(first) }
+
+        var results: [Subnet] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            defer { ptr = cur.pointee.ifa_next }
+            guard let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+                  let maskSA = cur.pointee.ifa_netmask, maskSA.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            let flags = Int32(cur.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            let name = String(cString: cur.pointee.ifa_name)
+            guard isVirtualBridgeInterface(name) else { continue }
+
+            let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let msin = maskSA.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let hostIPv4 = UInt32(bigEndian: sin.sin_addr.s_addr)
+            let netmask = UInt32(bigEndian: msin.sin_addr.s_addr)
+            // 排除无效掩码与链路本地 169.254.0.0/16
+            guard netmask != 0, netmask != 0xFFFF_FFFF, (hostIPv4 >> 16) != 0xA9FE else { continue }
+
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var addrCopy = sin.sin_addr
+            guard inet_ntop(AF_INET, &addrCopy, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let hostIP = String(cString: buf)
+            guard !hostIP.isEmpty else { continue }
+
+            results.append(Subnet(interface: name, hostIP: hostIP, hostIPv4: hostIPv4, netmask: netmask))
+        }
+        return results
+    }
+}
 
 /// 探测外挂 `FlameHelper` 能力与状态的单一数据源，并通过 Mach XPC 下发写操作。
 ///
@@ -629,12 +746,13 @@ final class HelperGatewayStore: ObservableObject {
         return "未命名设备"
     }
 
-    /// 判断源 IP 是否为非本机的局域网旁路由设备，并返回展示名与设备图标符号。
-    /// 优先匹配 DHCP 租约/已发现设备的主机名（或自定义备注/型号/厂商）；若为手动配置旁路由设备（未走 DHCP），
-    /// 在网关启用且源 IP 属于当前物理局域网网段且不等于本机 LAN IP 时，回退显示设备 IP。
+    /// 判断源 IP 是否为非本机的局域网旁路由设备或本机虚拟网桥内的虚拟机，并返回展示名与设备图标符号。
+    /// 优先级：
+    /// 1. Helper DHCP 租约 / 已发现设备；
+    /// 2. 本机动态探测的虚拟网桥子网（`bridge*` / `vnic*` / `vmnet*`，不依赖 Helper 或旁路由开关）；
+    /// 3. 旁路由启用且源 IP 属于当前物理局域网网段时的 IP 回退。
     func resolveLANDevice(forIP ip: String?) -> (displayName: String, symbol: String, ip: String)? {
-        guard isHelperRunning,
-              let raw = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let raw = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               !raw.hasPrefix("127."),
               !raw.hasPrefix("198.18."),
@@ -642,12 +760,21 @@ final class HelperGatewayStore: ObservableObject {
               raw != gatewayStatus.lanIP else {
             return nil
         }
-        if let dev = deviceByIP[raw] {
+        if isHelperRunning, let dev = deviceByIP[raw] {
             let name = displayName(for: dev)
             let resolvedName = (name == "未命名设备" || name == "隐私地址设备") ? raw : name
             return (resolvedName, GatewayPane.deviceSymbol(for: dev), raw)
         }
-        guard gatewayRunning,
+        if let vm = VirtualBridgeDetector.match(ip: raw) {
+            let aliases = (UserDefaults.standard.dictionary(forKey: GatewayPane.lanProxyAliasesKey) as? [String: String]) ?? [:]
+            let customAlias = aliases[raw]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (customAlias?.isEmpty == false) ? customAlias! : vm.displayName
+            let customIcon = GatewayDeviceIconStore.shared.icon(forKey: GatewayDeviceIconStore.ipKey(raw))
+            let symbol = (customIcon?.isEmpty == false) ? customIcon! : vm.symbol
+            return (name, symbol, raw)
+        }
+        guard isHelperRunning,
+              gatewayRunning,
               gatewayStatus.gatewayActive,
               !gatewayStatus.lanIP.isEmpty,
               !gatewayStatus.subnetMask.isEmpty,
@@ -658,17 +785,9 @@ final class HelperGatewayStore: ObservableObject {
     }
 
     private static func isSameIPv4Subnet(_ ipA: String, _ ipB: String, mask: String) -> Bool {
-        func parse(_ s: String) -> UInt32? {
-            let parts = s.split(separator: ".")
-            guard parts.count == 4 else { return nil }
-            var v: UInt32 = 0
-            for p in parts {
-                guard let b = UInt32(p), b <= 255 else { return nil }
-                v = (v << 8) | b
-            }
-            return v
-        }
-        guard let a = parse(ipA), let b = parse(ipB), let m = parse(mask) else { return false }
+        guard let a = VirtualBridgeDetector.parseIPv4(ipA),
+              let b = VirtualBridgeDetector.parseIPv4(ipB),
+              let m = VirtualBridgeDetector.parseIPv4(mask) else { return false }
         return (a & m) == (b & m)
     }
 

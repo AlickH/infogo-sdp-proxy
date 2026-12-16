@@ -47,7 +47,7 @@ public enum LocalHTTPValidator {
 final class LocalHTTPServer: @unchecked Sendable {
     struct Handlers {
         let mappingJSON: @Sendable () -> Data
-        let mappingJSONForPort: @Sendable (Int) -> Data
+        let mappingJSONForPort: @Sendable (Int, String?) -> Data
         let statusJSON: @Sendable () -> Data
         let gatewayStatusJSON: @Sendable () -> Data
         let dhcpLeasesJSON: @Sendable () -> Data
@@ -55,7 +55,7 @@ final class LocalHTTPServer: @unchecked Sendable {
 
         init(
             mappingJSON: @escaping @Sendable () -> Data,
-            mappingJSONForPort: @escaping @Sendable (Int) -> Data,
+            mappingJSONForPort: @escaping @Sendable (Int, String?) -> Data,
             statusJSON: @escaping @Sendable () -> Data,
             gatewayStatusJSON: @escaping @Sendable () -> Data,
             dhcpLeasesJSON: @escaping @Sendable () -> Data,
@@ -187,8 +187,8 @@ final class LocalHTTPServer: @unchecked Sendable {
         case .allowed(let path):
             switch path {
             case "/mapping", "/":
-                if let port = Self.queryPort(from: reqText) {
-                    writeResponse(fd: fd, status: "200 OK", body: handlers.mappingJSONForPort(port))
+                if let q = Self.queryPortAndProto(from: reqText) {
+                    writeResponse(fd: fd, status: "200 OK", body: handlers.mappingJSONForPort(q.port, q.proto))
                 } else {
                     writeResponse(fd: fd, status: "200 OK", body: handlers.mappingJSON())
                 }
@@ -206,18 +206,32 @@ final class LocalHTTPServer: @unchecked Sendable {
         }
     }
 
-    /// 从请求行取 `?port=NNNN`；LocalHTTPValidator 只返回去掉 query 的 path，
+    /// 从请求行取 `?port=NNNN[&proto=tcp|udp]`；LocalHTTPValidator 只返回去掉 query 的 path，
     /// 所以这里单独解析原始请求行。
-    private static func queryPort(from rawRequest: String) -> Int? {
+    private static func queryPortAndProto(from rawRequest: String) -> (port: Int, proto: String?)? {
         guard let firstLine = rawRequest.split(separator: "\r\n", maxSplits: 1,
                                                omittingEmptySubsequences: false).first else {
             return nil
         }
         let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2, let q = String(parts[1]).firstIndex(of: "?") else { return nil }
-        let query = String(parts[1])[String(parts[1]).index(after: q)...]
-        guard query.hasPrefix("port=") else { return nil }
-        return Int(query.dropFirst(5))
+        guard parts.count >= 2 else { return nil }
+        let target = String(parts[1])
+        guard let q = target.firstIndex(of: "?") else { return nil }
+        let query = target[target.index(after: q)...]
+        var port: Int?
+        var proto: String?
+        for item in query.split(separator: "&") {
+            let kv = item.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            if kv[0] == "port" {
+                port = Int(kv[1])
+            } else if kv[0] == "proto" {
+                let p = String(kv[1]).lowercased()
+                if !p.isEmpty { proto = p }
+            }
+        }
+        guard let port else { return nil }
+        return (port, proto)
     }
 
     private static func containsHeaderTerminator(_ bytes: [UInt8]) -> Bool {

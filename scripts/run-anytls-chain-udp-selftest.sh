@@ -51,27 +51,18 @@ done
 grep -q "tcp server started" "$WORK/anytls.log" || { echo "❌ sing-box 未就绪"; cat "$WORK/anytls.log"; exit 1; }
 echo "  sing-box AnyTLS 127.0.0.1:$AT_PORT  UDP echo 127.0.0.1:$ECHO_PORT"
 
-FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I ne/Proxy/Reality \
-  -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-  -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o" >/dev/null
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I ne/Proxy/SwiftQUIC \
-  -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-  -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o" >/dev/null
-
 cp build/ss-chain-udp/ProbeStub.swift "$D/ProbeStub.swift" 2>/dev/null || {
   echo "缺少 ProbeStub"; exit 1; }
 
 swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
-  -import-objc-header Tools/RealitySelfTest/bridge.h \
-  -I ne/Proxy/Reality -I ne/Proxy/SwiftQUIC -F "$FW" \
+  -I ne/Proxy/Reality -I ne/Proxy/SwiftQUIC  \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
   ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift "$D/ProbeStub.swift" \
   ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
   ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift ne/Proxy/VMess/VMessCrypto.swift \
   ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
-  Vendor/SpotierCore/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
   ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
   ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
   ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
@@ -80,8 +71,8 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
   ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
   ne/Proxy/Core/Restls.swift ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
   ne/Proxy/AnyTLS/AnyTLSDialer.swift ne/Proxy/AnyTLS/AnyTLSPadding.swift \
-  "$D/RealityTLS.o" "$D/QUICTLSBridge.o" Tools/AnyTLSChainUDPTest.swift \
-  -framework SDPTransport -framework Foundation -framework Network -framework Security -lc++ \
-  -o "$D/probe" || { echo "❌ 编译失败"; exit 1; }
+    Tools/AnyTLSChainUDPTest.swift \
+   -framework Foundation -framework Network -framework Security  \
+  ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe" || { echo "❌ 编译失败"; exit 1; }
 
 "$D/probe" "$AT_PORT" "$ECHO_PORT" || { echo "==> sing-box 日志"; tail -20 "$WORK/anytls.log"; exit 1; }

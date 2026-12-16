@@ -136,6 +136,7 @@ struct H2ClientSelfTest {
     private final class MockH2Bridge: H2TLSBridge, @unchecked Sendable {
         let queue: DispatchQueue
         var handshakeMilliseconds: Double = 0
+        var negotiatedALPN: String? { nil }
         var handshakeHandler: ((Error?) -> Void)?
         var dataHandler: ((Data) -> Void)?
         var failureHandler: ((Error) -> Void)?
@@ -482,6 +483,7 @@ struct H2ClientSelfTest {
         do {
             final class NeverStartBridge: H2TLSBridge, @unchecked Sendable {
                 var handshakeMilliseconds: Double = 0
+                var negotiatedALPN: String? { nil }
                 var handshakeHandler: ((Error?) -> Void)?
                 var dataHandler: ((Data) -> Void)?
                 var failureHandler: ((Error) -> Void)?

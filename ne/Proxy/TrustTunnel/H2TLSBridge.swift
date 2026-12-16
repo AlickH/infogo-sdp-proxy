@@ -11,6 +11,7 @@ final class H2ProxyStreamTLSBridge: H2TLSBridge, @unchecked Sendable {
     private static let handshakeTimeout: TimeInterval = 20
 
     private let queue: DispatchQueue
+    private let alpnProvider: (() -> String?)?
     private let open: @Sendable (@escaping @Sendable (Result<ProxyStream, Error>) -> Void) -> Void
 
     private var stream: ProxyStream?
@@ -19,6 +20,7 @@ final class H2ProxyStreamTLSBridge: H2TLSBridge, @unchecked Sendable {
     private var handshakeDone = false
     private var startedAt = 0.0
     private var measured = 0.0
+    private(set) var negotiatedALPN: String?
     private var timeoutItem: DispatchWorkItem?
     private let finishOnce = OnceFlag()
 
@@ -27,8 +29,10 @@ final class H2ProxyStreamTLSBridge: H2TLSBridge, @unchecked Sendable {
     var failureHandler: ((Error) -> Void)?
 
     init(queue: DispatchQueue,
+         negotiatedALPN: (() -> String?)? = nil,
          open: @escaping @Sendable (@escaping @Sendable (Result<ProxyStream, Error>) -> Void) -> Void) {
         self.queue = queue
+        self.alpnProvider = negotiatedALPN
         self.open = open
     }
 
@@ -56,6 +60,9 @@ final class H2ProxyStreamTLSBridge: H2TLSBridge, @unchecked Sendable {
                     self.timeoutItem = nil
                     self.measured = (ProcessInfo.processInfo.systemUptime
                                      - self.startedAt) * 1000
+                    let alpn = self.alpnProvider?()
+                        ?? (stream as? BoringTLSStream)?.negotiatedALPN
+                    self.negotiatedALPN = alpn?.isEmpty == false ? alpn : nil
                     self.stream = stream
                     stream.onFailure = { [weak self] error in
                         self?.queue.async { self?.fail(error) }

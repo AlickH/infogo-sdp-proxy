@@ -38,9 +38,13 @@ final class TunnelNetstack: @unchecked Sendable {
     private var udpWaiters: [UInt16: (Data) -> Void] = [:]
     private var udpSessions: [UInt16: TunnelUDPSession] = [:]
     private var pingWaiters: [TunnelPingKey: TunnelPingWaiter] = [:]
-    private var inboundTCPBridges: [TunnelTCPKey: NWConnection] = [:]
+    private var inboundTCPBridges: [TunnelTCPKey: ManagedNWConnection] = [:]
     private var inboundUDP: [TunnelInboundUDPKey: TunnelInboundUDPSession] = [:]
     private var timer: DispatchSourceTimer?
+    // 入站本地转发的固定专用队列：禁止按连接/会话动态新建 DispatchQueue。
+    private let timerQueue = DispatchQueue(label: "com.alick.flame.tunnelnetstack.timer", qos: .utility)
+    private let inboundTCPQueue = DispatchQueue(label: "com.alick.flame.tunnelnetstack.inbound.tcp", qos: .utility)
+    private let inboundUDPQueue = DispatchQueue(label: "com.alick.flame.tunnelnetstack.inbound.udp", qos: .utility)
 
     /// 是否把发往 `localIPv4` 且未命中任何出站连接/会话的入站流量转发到
     /// 本机 `127.0.0.1:<dstPort>`。默认关闭：TCP 回 RST、UDP/ICMP 静默丢弃
@@ -75,7 +79,7 @@ final class TunnelNetstack: @unchecked Sendable {
         self.consumeUnmatchedInbound = consumeUnmatchedInbound
         self.sendIPPacket = sendIPPacket
 
-        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let t = DispatchSource.makeTimerSource(queue: timerQueue)
         t.schedule(deadline: .now() + 0.2, repeating: 0.2, leeway: .milliseconds(40))
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
@@ -103,8 +107,8 @@ final class TunnelNetstack: @unchecked Sendable {
         t?.cancel()
         for c in conns { c.cancel() }
         for s in sessions { s.onExpire?() }
-        for b in tcpBridges { b.cancel() }
-        for f in udpFlows { f.connection.cancel() }
+        for b in tcpBridges { b.close() }
+        for f in udpFlows { f.connection.close() }
     }
 
     /// 当前出站 UDP 会话数（自检与诊断用）。
@@ -363,7 +367,7 @@ final class TunnelNetstack: @unchecked Sendable {
         tcpConns.removeValue(forKey: key)
         let bridge = inboundTCPBridges.removeValue(forKey: key)
         lock.unlock()
-        bridge?.cancel()
+        bridge?.close()
     }
 
     // MARK: - 双向 UDP 会话
@@ -524,34 +528,37 @@ final class TunnelNetstack: @unchecked Sendable {
             conn.cancel()
             return
         }
-        let nw = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .tcp)
+        let nw = ManagedNWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .tcp)
         let bridgeKey = TunnelTCPKey(localPort: conn.localPort,
                                      remoteIPv4: conn.remoteIPv4,
                                      remotePort: conn.remotePort)
         lock.lock()
         inboundTCPBridges[bridgeKey] = nw
         lock.unlock()
-        let queue = DispatchQueue(label: "tunnelnetstack.inbound.tcp.\(localPort)", qos: .utility)
-        nw.stateUpdateHandler = { [weak self, weak conn] state in
+        nw.stateUpdateHandler = { [weak self, weak conn, weak nw] state in
             switch state {
             case .ready:
-                guard let self, let conn else { return }
+                guard let self, let conn, let nw else { return }
                 self.pumpTunnelTCPToLocal(conn: conn, nw: nw)
                 self.pumpLocalTCPToTunnel(conn: conn, nw: nw)
             case .failed, .cancelled:
+                nw?.close()
                 conn?.cancel()
-                self?.lock.lock()
-                self?.inboundTCPBridges.removeValue(forKey: bridgeKey)
-                self?.lock.unlock()
+                guard let self, let nw else { return }
+                self.lock.lock()
+                if self.inboundTCPBridges[bridgeKey] === nw {
+                    self.inboundTCPBridges.removeValue(forKey: bridgeKey)
+                }
+                self.lock.unlock()
             default:
                 break
             }
         }
-        conn.onFailure = { _ in nw.cancel() }
-        nw.start(queue: queue)
+        conn.onFailure = { [weak nw] _ in nw?.close() }
+        nw.start(queue: inboundTCPQueue)
     }
 
-    private func pumpTunnelTCPToLocal(conn: TunnelTCPConnection, nw: NWConnection) {
+    private func pumpTunnelTCPToLocal(conn: TunnelTCPConnection, nw: ManagedNWConnection) {
         conn.receive(maximumLength: 65536) { [weak self, weak conn] data, isDone, error in
             guard let self, let conn else { return }
             if let data, !data.isEmpty {
@@ -576,7 +583,7 @@ final class TunnelNetstack: @unchecked Sendable {
         }
     }
 
-    private func pumpLocalTCPToTunnel(conn: TunnelTCPConnection, nw: NWConnection) {
+    private func pumpLocalTCPToTunnel(conn: TunnelTCPConnection, nw: ManagedNWConnection) {
         nw.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak conn] data, _, isComplete, error in
             guard let self, let conn else { return }
             if let data, !data.isEmpty {
@@ -605,18 +612,19 @@ final class TunnelNetstack: @unchecked Sendable {
         }
         lock.unlock()
         guard let port = NWEndpoint.Port(rawValue: localPort) else { return }
-        let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .udp)
+        let conn = ManagedNWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .udp)
         let session = TunnelInboundUDPSession(connection: conn)
         lock.lock()
         if let raced = inboundUDP[key] {
             lock.unlock()
             raced.lastActive = Date()
             raced.connection.send(content: payload, completion: .contentProcessed { _ in })
+            conn.close()
             return
         }
         inboundUDP[key] = session
         lock.unlock()
-        conn.start(queue: DispatchQueue(label: "tunnelnetstack.inbound.udp.\(localPort)", qos: .utility))
+        conn.start(queue: inboundUDPQueue)
         conn.send(content: payload, completion: .contentProcessed { _ in })
         receiveInboundUDP(session, key: key)
     }
@@ -631,9 +639,17 @@ final class TunnelNetstack: @unchecked Sendable {
                 self.emitUDPDatagram(srcPort: key.localPort, dstIP: key.remoteIPv4,
                                      dstPort: key.remotePort, payload: data)
             }
-            if error == nil {
-                self.receiveInboundUDP(session, key: key)
+            if let error {
+                _ = error
+                self.lock.lock()
+                if self.inboundUDP[key] === session {
+                    self.inboundUDP.removeValue(forKey: key)
+                }
+                self.lock.unlock()
+                session.connection.close()
+                return
             }
+            self.receiveInboundUDP(session, key: key)
         }
     }
 
@@ -669,7 +685,7 @@ final class TunnelNetstack: @unchecked Sendable {
         lock.unlock()
         for c in conns { c.tick(now: now) }
         for (_, session) in expiredSessions { session.onExpire?() }
-        for (_, session) in expiredInbound { session.connection.cancel() }
+        for (_, session) in expiredInbound { session.connection.close() }
     }
 
     private func allocatePort() -> UInt16 {
@@ -897,10 +913,10 @@ struct TunnelInboundUDPKey: Hashable {
 
 /// 入站 UDP 转发会话：对端五元组 → 本机 UDP 连接。`lastActive` 只在协议栈锁下读写。
 final class TunnelInboundUDPSession: @unchecked Sendable {
-    let connection: NWConnection
+    let connection: ManagedNWConnection
     var lastActive = Date()
 
-    init(connection: NWConnection) {
+    init(connection: ManagedNWConnection) {
         self.connection = connection
     }
 }

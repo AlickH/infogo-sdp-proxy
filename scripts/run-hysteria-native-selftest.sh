@@ -21,15 +21,9 @@ mkdir -p "$D"
 
 HYSTERIA2="${HYSTERIA2:-$ROOT/build/servers/hysteria2}"
 HYSTERIA_V1="${HYSTERIA_V1:-$ROOT/build/servers/hysteria-v1}"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
 
 if [ ! -x "$HYSTERIA2" ]; then
     echo "缺少 hysteria2 服务端：${HYSTERIA2}（可设 HYSTERIA2=...）" >&2
-    exit 1
-fi
-if [ ! -f "$FW/SDPTransport" ]; then
-    echo "缺少 SDPTransport：$FW" >&2
     exit 1
 fi
 
@@ -76,18 +70,6 @@ fi
 
 # ── 编译探针（C 层 + Swift 拨号器 + 测试主程序）────────────────────────
 echo "==> 编译 Hysteria 原生探针"
-FW_HEADERS="$FW/Headers"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
-    -c ne/Proxy/Hysteria/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-
-cat > "$D/bridge.h" <<'EOF'
-#import "HysteriaQUICC.h"
-#import "QUICTLSBridge.h"
-EOF
 
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
@@ -119,10 +101,11 @@ extension ProxyDialer {
 EOF
 
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
-    -import-objc-header "$D/bridge.h" \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
+    "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
+    "${SELFTEST_REALITYTLS_SOURCES[@]}" \
     "$D/ProbeStub.swift" \
+    ne/Proxy/Snell/SnellCrypto.swift ne/Proxy/Hysteria/HQObfsCodec.swift \
     ne/Proxy/Hysteria/Hysteria2Dialer.swift ne/Proxy/Hysteria/Hysteria1Dialer.swift \
     ne/Proxy/Hysteria/Hysteria2H3.swift ne/Proxy/Hysteria/Hysteria2SwiftClient.swift \
     ne/Proxy/Hysteria/Hysteria2Realm.swift \
@@ -136,10 +119,9 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/NativeSelfTestSupport.swift Tools/HysteriaNativeSelfTest.swift \
-    "$D/HysteriaQUICC.o" "$D/QUICTLSBridge.o" \
-    -F "$FWDIR" -framework SDPTransport -framework Foundation \
-    -framework Network -framework CryptoKit -framework Security -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
+      -framework Foundation \
+    -framework Network -framework CryptoKit -framework Security  \
+     ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$D/probe"
 
 SERVER_PID=""
 RELAY_PID=""

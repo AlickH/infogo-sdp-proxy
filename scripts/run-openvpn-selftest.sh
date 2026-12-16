@@ -38,24 +38,43 @@ xcrun swiftc -O -swift-version 5 \
     ne/Proxy/OpenVPN/OVPNLZO.swift Tools/OVPNLZOSelfTest.swift \
     -o "$D/lzotest"
 
-echo "==> 编译 BoringSSL 控制通道 TLS"
-xcrun clang++ -std=gnu++17 -fobjc-arc -O2 -DOVPN_TLS_SELFTEST \
-    -I ne/Merged \
-    -I Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
-    -c ne/Merged/OpenVPNTLS.mm -o "$D/OpenVPNTLS.o"
+echo "==> 编译 FlameShared 模块"
+mkdir -p "$D/FlameShared"
+xcrun swiftc -Onone -swift-version 5 -parse-as-library -emit-library -emit-module \
+    -module-name FlameShared \
+    -emit-module-path "$D/FlameShared/FlameShared.swiftmodule" \
+    Packages/FlameShared/Sources/FlameShared/*.swift \
+    -o "$D/FlameShared/libFlameShared.dylib"
 
-echo "==> 编译 OpenVPN 数据面探针"
-xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal -D OVPN_TLS_SELFTEST \
-    -Xcc -DOVPN_TLS_SELFTEST \
-    -import-objc-header Tools/OpenVPNProbe-Bridging.h \
-    -Xcc -Ine/Merged \
-    -Xcc -IVendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
+echo "==> 编译 OpenVPN 数据面探针（纯 Swift TLS）"
+xcrun swiftc -Onone -swift-version 5 -strict-concurrency=minimal -D OVPN_TLS_SELFTEST \
+    -I "$D/FlameShared" -L "$D/FlameShared" -lFlameShared \
+    -Xlinker -rpath -Xlinker "$D/FlameShared" \
     ne/Merged/Core/Diag.swift ne/Merged/Core/EngineProtocol.swift ne/Merged/Core/LatencyStore.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/SwiftTLS/*.swift \
+    ne/Proxy/Reality/RealityTLSFingerprints.swift \
+    ne/Proxy/Reality/RealityTLSHandshake.swift \
+    ne/Proxy/Reality/RealityTLSStream.swift \
+    ne/Proxy/SwiftQUIC/QUICConnection.swift \
+    ne/Proxy/SwiftQUIC/QUICDatagram.swift \
+    ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \
+    ne/Proxy/SwiftQUIC/QUICSessionCache.swift \
+    ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICFrames.swift \
+    ne/Proxy/SwiftQUIC/QUICPacket.swift \
+    ne/Proxy/SwiftQUIC/QUICStream.swift \
+    ne/Proxy/SwiftQUIC/QUICHandshake.swift \
+    ne/Proxy/SwiftQUIC/QUICJLSHandshake.swift \
+    ne/Proxy/SwiftQUIC/QUICPlaintextHandshake.swift \
+    ne/Proxy/SwiftQUIC/QUICTLSBridge.swift \
+    ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
+    ne/Proxy/SwiftQUIC/QUICVarint.swift \
+    ne/Merged/OpenVPNTLS.swift \
     ne/Proxy/OpenVPN/OVPNLZO.swift ne/Proxy/OpenVPN/OpenVPNProtocol.swift ne/Proxy/OpenVPN/OpenVPNEngine.swift \
-    Tools/OpenVPNNativeSelfTest.swift "$D/OpenVPNTLS.o" \
+    Tools/OpenVPNNativeSelfTest.swift \
     -framework NetworkExtension -framework Security -framework CryptoKit -framework Network \
-    -F Vendor/SDPTransport.xcframework/macos-arm64 -framework SDPTransport -lc++ -lresolv \
+    -lresolv \
     -o "$D/probe"
 
 # ── LZO1X 向量：两个方向都与 liblzo2 互验 ───────────────────────────────

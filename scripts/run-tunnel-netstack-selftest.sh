@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -swift-version 5 -parse-as-library \
+  ne/Proxy/Core/ProxyStream.swift \
   ne/Proxy/Core/TunnelNetstack.swift \
   Tools/TunnelNetstackSelfTest.swift \
   -framework Network \

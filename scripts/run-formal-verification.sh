@@ -49,7 +49,7 @@ xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 5 \
   ne/Proxy/OpenVPN/OVPNLZO.swift \
   ne/Proxy/WireGuard/Native/WGReplayWindow.swift ne/Proxy/WireGuard/Native/WGNoise.swift \
   ne/Proxy/WireGuard/Native/WGPacketCodec.swift ne/Proxy/WireGuard/Native/WGCrypto.swift \
-  Vendor/SpotierCore/EasyTierWire/ETBLAKE2s.swift \
+  ne/Proxy/EasyTier/EasyTierWire/ETBLAKE2s.swift \
   "$BUILD_PROP/FlameShared.o" "$BUILD_PROP/NativeCryptoC.o" \
   -framework Foundation -framework Network -framework NetworkExtension -framework SystemConfiguration -framework CryptoKit -lcompression \
   -o "$BUILD_FV/counterexample_witnesses"

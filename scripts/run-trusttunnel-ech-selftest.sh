@@ -28,8 +28,6 @@ source scripts/selftest-env.sh
 
 ROOT="${PWD}"
 D="${ROOT}/build/trusttunnel-ech"
-FW="${SELFTEST_TRANSPORT_FW}/SDPTransport.framework"
-FWDIR="${SELFTEST_TRANSPORT_FW}"
 MIHOMO="${MIHOMO:-${ROOT}/build/servers/mihomo/mihomo}"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
@@ -101,10 +99,8 @@ run_case() {
 # ── 依赖检查 ─────────────────────────────────────────────────────────
 info "依赖检查"
 [ -x "${MIHOMO}" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
-[ -f "${FW}/SDPTransport" ] || fail "缺少 SDPTransport：${FW}"
 command -v "${PY}" >/dev/null 2>&1 || fail "缺少 python3"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" -framework Security 
 command -v "${OPENSSL}" >/dev/null 2>&1 || fail "缺少 openssl"
 command -v "${GO}" >/dev/null 2>&1 || fail "缺少 go"
 
@@ -239,18 +235,6 @@ retry_build() {
 OBJ="${D}/obj"
 mkdir -p "${OBJ}"
 OBJS=()
-for mm in ne/Proxy/Core/BoringTLS.mm ne/Proxy/Reality/RealityTLS.mm \
-          ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
-          ne/Proxy/Hysteria/HysteriaQUICC.mm ne/Proxy/MASQUE/MASQUEC.mm \
-          ne/Proxy/SSH/SSHClient.mm ne/Merged/OpenVPNTLS.mm; do
-    obj="${OBJ}/$(basename "${mm}" .mm).o"
-    retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -D BORING_TLS \
-        "${SELFTEST_INCLUDES[@]}" \
-        -I "${FWDIR}/SDPTransport.framework/Headers" \
-        -IVendor/libssh2/include -c "${mm}" -o "${obj}" \
-        || fail "编译 ${mm} 失败"
-    OBJS+=("${obj}")
-done
 retry_build swiftc -O -swift-version 5 -D BORING_TLS \
     ${PROXY_SOURCES} \
     "${SELFTEST_NE_SOURCES[@]}" \
@@ -259,15 +243,10 @@ retry_build swiftc -O -swift-version 5 -D BORING_TLS \
     ne/Capture/PcapRecorder.swift \
     "${OBJS[@]}" \
     Tools/TrustTunnelECHSelfTest/main.swift \
-    -import-objc-header ne/bridge.h \
-    -F "${FWDIR}" -framework SDPTransport \
-    -F "${SELFTEST_TSBRIDGE_FW}" -framework Tsbridge \
+     -framework Tsbridge \
     Vendor/libssh2/lib/libssh2.a \
     -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml -lresolv \
-    -lc++ \
-    -Xlinker -rpath -Xlinker "${FWDIR}" \
-    -Xlinker -rpath -Xlinker "${SELFTEST_TSBRIDGE_FW}" \
-    -o "${BIN}" || fail "TrustTunnel ECH 探针编译失败"
+    -framework Security -o "${BIN}" || fail "TrustTunnel ECH 探针编译失败"
 echo "  探针：${BIN}"
 fi
 

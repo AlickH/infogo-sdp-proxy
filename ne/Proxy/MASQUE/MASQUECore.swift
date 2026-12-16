@@ -383,8 +383,8 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
             }
             keyDER = decoded
             var certificateError: NSError?
-            certificate = HTTP2TLSCreateClientCertificate(decoded,
-                                                          &certificateError)
+            certificate = BoringTLSCreateSelfSignedCertificate(decoded,
+                                                               &certificateError)
                 as Data?
             if certificate == nil {
                 configError = certificateError ?? masqueError(
@@ -692,6 +692,9 @@ class MASQUEFlowBase: MASQUEFlow, @unchecked Sendable {
         failed = true
         lastFailure = error
         notifyFailure(error)
+        // 本地协议错误（含接收缓冲超限）同样取消底层流，回收流槽位并停止
+        // 对端发送；对端终态时 cancel 幂等，不产生额外回调。
+        request.cancel()
     }
 
     func notifyFailure(_ error: Error) {
@@ -759,6 +762,13 @@ final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
                self.pendingMax >= data.count {
                 self.pending = nil
                 completion(data, self.eof, nil)
+                self.request.acknowledgeConsumed(data.count)
+                return
+            }
+            let buffered = self.rx.count - self.rxOffset
+            if self.request.transportKind == .h2,
+               buffered + data.count > HTTP2Client.tunnelReceiveWindow {
+                self.fail(masqueError(.protocol, "CONNECT 接收缓冲超过上限"))
                 return
             }
             if self.rxOffset == self.rx.count {
@@ -782,6 +792,7 @@ final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
             guard !self.base.failed else { return }
             self.base.failed = true
             self.base.lastFailure = error
+            self.request.cancel()
             if let pending = self.pending {
                 self.pending = nil
                 pending(nil, true, error)
@@ -887,6 +898,7 @@ final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
             pending = nil
             let eofNow = (rxOffset == rx.count) && eof
             completion(chunk, eofNow, nil)
+            request.acknowledgeConsumed(take)
             return
         }
         if base.failed {
@@ -914,7 +926,7 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
     private let base: MASQUEFlowBase
     private var capsuleBuffer = Data()
     private var capsuleOffset: Int = 0
-    private var pendingInbound: [Data] = []
+    private var pendingInbound: [(payload: Data, flowBytes: Int)] = []
     private var receiveHandler: ((Data) -> Void)?
 
     init(queue: DispatchQueue, request: MASQUETransportRequest) {
@@ -940,7 +952,7 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
     }
 
     func receiveDatagram(_ payload: Data) {
-        queue.async { self.deliver(payload) }
+        queue.async { self.deliver(payload, flowBytes: 0) }
     }
 
     func receiveFinish() {
@@ -990,11 +1002,14 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
         }
     }
 
-    private func deliver(_ payload: Data) {
+    private func deliver(_ payload: Data, flowBytes: Int) {
         if let receiveHandler {
             receiveHandler(payload)
+            request.acknowledgeConsumed(flowBytes)
         } else if pendingInbound.count < 1024 {
-            pendingInbound.append(payload)
+            pendingInbound.append((payload, flowBytes))
+        } else {
+            base.fail(masqueError(.protocol, "CONNECT-UDP 接收缓冲超过上限"))
         }
     }
 
@@ -1002,7 +1017,10 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
         guard let receiveHandler else { return }
         let pending = pendingInbound
         pendingInbound.removeAll()
-        for payload in pending { receiveHandler(payload) }
+        for item in pending {
+            receiveHandler(item.payload)
+            request.acknowledgeConsumed(item.flowBytes)
+        }
     }
 
     private func processCapsules() {
@@ -1023,11 +1041,14 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
             guard capsuleBuffer.count - header >= Int(length) else { break }
             let start = capsuleBuffer.startIndex + header
             let payload = capsuleBuffer.subdata(in: start..<(start + Int(length)))
+            let rawLength = header - position + Int(length)
             position = header + Int(length)
             if type == MASQUECapsuleType.datagram.rawValue {
-                deliver(payload)
+                deliver(payload, flowBytes: rawLength)
+            } else {
+                // 其它 capsule 类型按 RFC 9297 忽略；已消费的字节立即回补窗口。
+                request.acknowledgeConsumed(rawLength)
             }
-            // 其它 capsule 类型按 RFC 9297 忽略。
         }
         capsuleOffset = position
         if capsuleOffset == capsuleBuffer.count {
@@ -1054,7 +1075,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
     private var fastPacketHandler: ((Data) -> Void)?
     private var capsuleBuffer = Data()
     private var capsuleOffset: Int = 0
-    private var pendingPackets: [Data] = []
+    private var pendingPackets: [(packet: Data, flowBytes: Int)] = []
     private var packetHandler: ((Data) -> Void)?
     private var configurationHandler:
         (([String], [String], Bool, Bool) -> Void)?
@@ -1118,7 +1139,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
             handler(packet)
             return
         }
-        queue.async { self.deliverPacket(packet) }
+        queue.async { self.deliverPacket(packet, flowBytes: 0) }
     }
 
     func receiveFinish() {
@@ -1281,11 +1302,14 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
         }
     }
 
-    private func deliverPacket(_ packet: Data) {
+    private func deliverPacket(_ packet: Data, flowBytes: Int) {
         if let packetHandler {
             packetHandler(packet)
+            request.acknowledgeConsumed(flowBytes)
         } else if pendingPackets.count < 1024 {
-            pendingPackets.append(packet)
+            pendingPackets.append((packet, flowBytes))
+        } else {
+            base.fail(masqueError(.protocol, "CONNECT-IP 接收缓冲超过上限"))
         }
     }
 
@@ -1293,7 +1317,10 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
         guard let packetHandler else { return }
         let pending = pendingPackets
         pendingPackets.removeAll()
-        for packet in pending { packetHandler(packet) }
+        for item in pending {
+            packetHandler(item.packet)
+            request.acknowledgeConsumed(item.flowBytes)
+        }
     }
 
     private func notifyConfiguration() {
@@ -1320,11 +1347,12 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
             guard capsuleBuffer.count - header >= Int(length) else { break }
             let start = capsuleBuffer.startIndex + header
             let payload = capsuleBuffer.subdata(in: start..<(start + Int(length)))
+            let rawLength = header - position + Int(length)
             position = header + Int(length)
             switch type {
             case MASQUECapsuleType.datagram.rawValue:
                 // HTTP/2 CONNECT-IP（cf-connect-ip）：IP 包走 capsule。
-                deliverPacket(payload)
+                deliverPacket(payload, flowBytes: rawLength)
             case MASQUECapsuleType.addressAssign.rawValue:
                 do {
                     assignedAddresses = try MASQUEIPConfiguration
@@ -1332,6 +1360,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
                     addressAssignReceived = true
                     configReceived = true
                     notifyConfiguration()
+                    request.acknowledgeConsumed(rawLength)
                 } catch {
                     base.fail(error)
                     capsuleBuffer.removeAll()
@@ -1345,6 +1374,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
                     routeAdvReceived = true
                     configReceived = true
                     notifyConfiguration()
+                    request.acknowledgeConsumed(rawLength)
                 } catch {
                     base.fail(error)
                     capsuleBuffer.removeAll()
@@ -1352,7 +1382,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
                     return
                 }
             default:
-                break
+                request.acknowledgeConsumed(rawLength)
             }
         }
         capsuleOffset = position

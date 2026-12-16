@@ -28,6 +28,7 @@ SOURCES=(
   ne/Merged/Core/EngineProtocol.swift
   ne/Merged/Core/Diag.swift
   ne/Merged/Net/DnsMessage.swift
+  ne/Proxy/Core/ProxyStream.swift
   ne/Merged/Net/DnsDoTConnection.swift
   ne/Merged/Net/DnsProxy.swift
   Tools/DoTPoolSelfTest.swift

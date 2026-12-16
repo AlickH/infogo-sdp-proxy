@@ -1265,7 +1265,7 @@ private final class SudokuBox<T>: @unchecked Sendable {
 }
 
 final class ByteTCP: SudokuByteStream, @unchecked Sendable {
-    private let conn: NWConnection
+    private let conn: ManagedNWConnection
     private let ioQueue = DispatchQueue(label: "sudoku.tcp")
     private var buffer = Data()
     private var bufferOffset = 0
@@ -1287,7 +1287,7 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
             tcpOptions.noDelay = true
         }
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: host)
-        conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        conn = ManagedNWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
     }
 
     func start(timeout: TimeInterval) throws {
@@ -1295,7 +1295,7 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
         let lock = NSLock()
         let settled = SudokuBox(false)
         let failure = SudokuBox<Error?>(nil)
-        conn.stateUpdateHandler = { state in
+        conn.stateUpdateHandler = { [weak conn] state in
             var first = false
             lock.lock()
             if !settled.value {
@@ -1309,11 +1309,14 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
                 }
             }
             lock.unlock()
-            if first { sem.signal() }
+            if first {
+                if case .ready = state {} else { conn?.close() }
+                sem.signal()
+            }
         }
         conn.start(queue: ioQueue)
         if sem.wait(timeout: .now() + timeout) == .timedOut {
-            conn.cancel()
+            conn.close()
             throw SudokuCoreError.message("tcp connect timeout")
         }
         if let error = failure.value { throw error }
@@ -1328,6 +1331,7 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
             sem.signal()
         })
         if sem.wait(timeout: .now() + 30) == .timedOut {
+            conn.close()
             throw SudokuCoreError.message("tcp send timeout")
         }
         if let error = failure.value { throw error }
@@ -1408,7 +1412,7 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
                   completion: .contentProcessed { _ in })
     }
 
-    func cancel() { conn.cancel() }
+    func cancel() { conn.close() }
 }
 
 // MARK: - 会话（obfs + record + KIP 数据面）

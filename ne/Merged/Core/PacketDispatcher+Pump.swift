@@ -85,15 +85,15 @@ extension PacketDispatcher {
 
     /// 首包 PROCESS 查询未命中且 helper 可达时，挂起该 flow 的包并异步查询。
     /// 返回 false 表示不挂起，调用方按无进程信息继续分类。
-    private func processLookupMiss(sourcePort: UInt16) -> Bool {
+    private func processLookupMiss(sourcePort: UInt16, proto: UInt8) -> Bool {
         guard HelperProcessLookup.usesAsyncLookup else { return false }
         guard sourcePort > 0 else { return false }
         guard HelperProcessLookup.helperAvailable else { return false }
-        return HelperProcessLookup.cached(sourcePort: sourcePort) == nil
+        return HelperProcessLookup.cached(sourcePort: sourcePort, proto: proto) == nil
     }
 
     @discardableResult
-    private func parkProcessFlow(_ key: PendingProcessKey, packet: Data, sourcePort: UInt16) -> Bool {
+    private func parkProcessFlow(_ key: PendingProcessKey, packet: Data, sourcePort: UInt16, proto: UInt8) -> Bool {
         guard running else { return false }
         guard pendingProcessBatches.count < Self.maxPendingProcessFlows else {
             pendingProcessDropped &+= 1
@@ -111,7 +111,7 @@ extension PacketDispatcher {
         }
         pendingProcessTimers[key] = timer
         pumpQueue.asyncAfter(deadline: .now() + Self.pendingProcessTimeout, execute: timer)
-        HelperProcessLookup.request(sourcePort: sourcePort) { [weak self] _ in
+        HelperProcessLookup.request(sourcePort: sourcePort, proto: proto) { [weak self] _ in
             guard let self else { return }
             self.pumpQueue.async { self.resumeProcessFlow(key) }
         }
@@ -275,15 +275,15 @@ extension PacketDispatcher {
                        rules?.needsProcess == true,
                        let connKey6,
                        let sp6 = hdr6.srcPort,
-                       self.processLookupMiss(sourcePort: sp6),
-                       self.parkProcessFlow(.v6(connKey6), packet: packet, sourcePort: sp6) {
+                       self.processLookupMiss(sourcePort: sp6, proto: hdr6.nextHeader),
+                       self.parkProcessFlow(.v6(connKey6), packet: packet, sourcePort: sp6, proto: hdr6.nextHeader) {
                         continue
                     }
                     let proc6: HelperProcessLookup.ProcessInfo? = (rules?.needsProcess == true)
                         ? hdr6.srcPort.flatMap {
                             HelperProcessLookup.usesAsyncLookup
-                                ? HelperProcessLookup.cached(sourcePort: $0)
-                                : HelperProcessLookup.lookup(sourcePort: $0)
+                                ? HelperProcessLookup.cached(sourcePort: $0, proto: hdr6.nextHeader)
+                                : HelperProcessLookup.lookup(sourcePort: $0, proto: hdr6.nextHeader)
                         }
                         : nil
                     // [UInt8] 形态的源/目的地址只在未钉住的这次匹配上构造：
@@ -338,7 +338,7 @@ extension PacketDispatcher {
                         remoteAddress: IPv6Addr.string(hdr6.dst),
                         country: TunnelRequestLog.countryCode(for: realIP6String))
                     if let reply = RejectResponder.response(for: packet) {
-                        HelperProcessLookup.deferRejectReply(sourcePort: hdr6.srcPort) { [weak self] in
+                        HelperProcessLookup.deferRejectReply(sourcePort: hdr6.srcPort, proto: 17) { [weak self] in
                             self?.writeToFlow(reply)
                         }
                     }
@@ -370,7 +370,7 @@ extension PacketDispatcher {
                     // REJECT-DROP（或高频自动升级）静默丢弃；其余待 Helper 扫出源进程（上限 60ms）后回 RST / ICMP。
                     if effectivePolicy != .drop,
                        let reply = RejectResponder.response(for: packet) {
-                        HelperProcessLookup.deferRejectReply(sourcePort: hdr6.srcPort) { [weak self] in
+                        HelperProcessLookup.deferRejectReply(sourcePort: hdr6.srcPort, proto: hdr6.nextHeader) { [weak self] in
                             self?.writeToFlow(reply)
                         }
                     }
@@ -478,8 +478,8 @@ extension PacketDispatcher {
                    rules?.needsProcess == true,
                    let connKey,
                    let sp = hdr.srcPort,
-                   self.processLookupMiss(sourcePort: sp),
-                   self.parkProcessFlow(.v4(connKey), packet: packet, sourcePort: sp) {
+                   self.processLookupMiss(sourcePort: sp, proto: hdr.proto),
+                   self.parkProcessFlow(.v4(connKey), packet: packet, sourcePort: sp, proto: hdr.proto) {
                     continue
                 }
                 let sniff: (proto: String?, host: String?)
@@ -500,8 +500,8 @@ extension PacketDispatcher {
                     let proc4: HelperProcessLookup.ProcessInfo? = (rules?.needsProcess == true)
                         ? hdr.srcPort.flatMap {
                             HelperProcessLookup.usesAsyncLookup
-                                ? HelperProcessLookup.cached(sourcePort: $0)
-                                : HelperProcessLookup.lookup(sourcePort: $0)
+                                ? HelperProcessLookup.cached(sourcePort: $0, proto: hdr.proto)
+                                : HelperProcessLookup.lookup(sourcePort: $0, proto: hdr.proto)
                         }
                         : nil
                     let ctx = MatchContext(
@@ -579,7 +579,7 @@ extension PacketDispatcher {
                     remoteAddress: IPPrefix.string(dst),
                     country: TunnelRequestLog.countryCode(for: realIPString))
                 if let reply = RejectResponder.response(for: packet) {
-                    HelperProcessLookup.deferRejectReply(sourcePort: hdr.srcPort) { [weak self] in
+                    HelperProcessLookup.deferRejectReply(sourcePort: hdr.srcPort, proto: 17) { [weak self] in
                         self?.writeToFlow(reply)
                     }
                 }
@@ -676,7 +676,7 @@ extension PacketDispatcher {
                 // 其余待 Helper 扫出源进程（上限 60ms）后回 RST / ICMP，避免客户端 socket 先被销毁。
                 if effectivePolicy != .drop,
                    let reply = RejectResponder.response(for: outgoing) {
-                    HelperProcessLookup.deferRejectReply(sourcePort: hdr.srcPort) { [weak self] in
+                    HelperProcessLookup.deferRejectReply(sourcePort: hdr.srcPort, proto: hdr.proto) { [weak self] in
                         self?.writeToFlow(reply)
                     }
                 }

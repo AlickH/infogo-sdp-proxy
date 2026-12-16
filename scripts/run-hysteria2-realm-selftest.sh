@@ -22,14 +22,11 @@ D="$ROOT/build/hy2-realm"
 mkdir -p "$D"
 
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
 STUN_SCRIPT="$ROOT/scripts/easytier-stun-server.py"
 
 fail() { echo "FAIL $*" >&2; exit 1; }
 
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 服务端：${MIHOMO}（可设 MIHOMO=...）"
-[ -f "$FW/SDPTransport" ] || fail "缺少 SDPTransport：$FW"
 [ -f "$STUN_SCRIPT" ] || fail "缺少 STUN server 脚本：$STUN_SCRIPT"
 command -v openssl >/dev/null 2>&1 || fail "缺少 openssl"
 command -v python3 >/dev/null 2>&1 || fail "缺少 python3"
@@ -186,22 +183,6 @@ echo "==> realm 注册完成：$REALM_TLS_ID / $REALM_HTTP_ID"
 
 # ── 编译探针 ─────────────────────────────────────────────────────────────
 echo "==> 编译 Hysteria2 realm 探针"
-FW_HEADERS="$FW/Headers"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
-    -c ne/Proxy/Hysteria/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
-    -c ne/Proxy/Core/BoringTLS.mm -o "$D/BoringTLS.o"
-
-cat > "$D/bridge.h" <<'EOF'
-#import "HysteriaQUICC.h"
-#import "QUICTLSBridge.h"
-#import "BoringTLS.h"
-EOF
 
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
@@ -233,7 +214,6 @@ extension ProxyDialer {
 EOF
 
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
-    -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/BoringTLSStream.swift \
@@ -250,10 +230,9 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/NativeSelfTestSupport.swift Tools/HysteriaRealmSelfTest.swift \
-    "$D/HysteriaQUICC.o" "$D/QUICTLSBridge.o" "$D/BoringTLS.o" \
-    -F "$FWDIR" -framework SDPTransport -framework Foundation \
-    -framework Network -framework CryptoKit -framework Security -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
+      -framework Foundation \
+    -framework Network -framework CryptoKit -framework Security  \
+     ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$D/probe"
 
 PROBE="$D/probe"
 

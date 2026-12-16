@@ -38,9 +38,9 @@ FAKE_PORT=$(free_port)
 
 echo "=== 准备测试服务端（Xray-core 仅作对端）==="
 # xray 必须先构建：下面要用它生成 UUID/密钥。
-(cd Tools/XrayServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
+[ -x "$ROOT/build/xray" ] || (cd Tools/XrayServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
     go build -o "$ROOT/build/xray" github.com/xtls/xray-core/main)
-(cd Tools/RealityServer && go build -o "$ROOT/build/reality-server" .)
+[ -x "$ROOT/build/reality-server" ] || (cd Tools/RealityServer && go build -o "$ROOT/build/reality-server" .)
 UUID_VISION=$("$ROOT/build/xray" uuid)
 UUID_PLAIN=$("$ROOT/build/xray" uuid)
 
@@ -96,14 +96,8 @@ done
 grep -q "started" build/reality-server.log || { echo "xray 服务端启动失败"; cat build/reality-server.log; exit 1; }
 
 echo "=== 编译原生客户端自检程序（与 App 同一份源码）==="
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o build/RealityTLS.o
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o build/QUICTLSBridge.o
 swiftc -O -swift-version 6 -strict-concurrency=minimal \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}"  \
     Tools/RealitySelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Merged/Core/Diag.swift \
@@ -115,9 +109,11 @@ swiftc -O -swift-version 6 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift ne/Proxy/SwiftQUIC/QUICConnection.swift \
     ne/Proxy/SwiftQUIC/QUICStream.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/Reality/RealityVision.swift \
-    build/RealityTLS.o build/QUICTLSBridge.o \
-    -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
-    -framework Network -lc++ -o build/reality-selftest
+    ne/Proxy/Reality/RealityTLSFingerprints.swift \
+    ne/Proxy/Reality/RealityTLSHandshake.swift \
+    ne/Proxy/Reality/RealityTLSStream.swift \
+    -framework Foundation \
+    -framework Network  ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -framework Security -o build/reality-selftest
 
 run_test() {
     local label="$1"; local log="$2"; shift 2
@@ -144,17 +140,21 @@ COMMON=("$REALITY_PORT" "www.apple.com" "$PUBLIC_KEY" "$SHORT_ID")
 
 run_test "vision + 1MB 回显（完整封帧）" stream \
     "${COMMON[@]}" "$UUID_VISION" vision 127.0.0.1 "$ECHO_PORT" 1048576 127.0.0.1
-# AuthKey 逐字节对齐：客户端日志里的 authKey 必须等于服务端 REALITY 日志里的 AuthKey
-CLIENT_AUTH=$(grep -o "authKey [0-9a-f]*" build/reality-client-stream.log | head -1 | awk '{print $2}')
+# AuthKey 摘要对齐：客户端不再打印明文 AuthKey（安全修复），只打印前 16 字节的
+# SHA-256 摘要前 8 字节（authKeyDigest）；服务端 xray 日志暴露 AuthKey 前 16 字节，
+# 对其做同样的摘要计算后比对。
+CLIENT_DIGEST=$(grep -o "authKeyDigest [0-9a-f]*" build/reality-client-stream.log | head -1 | awk '{print $2}')
 SERVER_AUTH=$(grep -o "hs.c.AuthKey\[:16\]: \[[0-9 ]*\]" build/reality-server.log | tail -1 \
     | python3 -c 'import sys,re; m=re.search(r"\[([0-9 ]+)\]", sys.stdin.read()); print("".join("%02x"%int(n) for n in m.group(1).split()) if m else "")')
-if [ -z "$CLIENT_AUTH" ] || [ -z "$SERVER_AUTH" ]; then
-    echo "FAIL AuthKey 向量：缺少日志（client='$CLIENT_AUTH' server='$SERVER_AUTH'）"; exit 1
+SERVER_DIGEST=$(printf %s "$SERVER_AUTH" | python3 -c 'import sys,hashlib; h=sys.stdin.read().strip(); print(hashlib.sha256(bytes.fromhex(h)).digest()[:8].hex() if h else "")')
+if [ -z "$CLIENT_DIGEST" ] || [ -z "$SERVER_DIGEST" ]; then
+    echo "FAIL AuthKey 摘要：缺少日志（client='$CLIENT_DIGEST' server='$SERVER_DIGEST'）"; exit 1
 fi
-case "$CLIENT_AUTH" in
-    "$SERVER_AUTH"*) echo "PASS REALITY AuthKey 逐字节一致（前16字节 ${SERVER_AUTH}）" ;;
-    *) echo "FAIL AuthKey 不一致 client=$CLIENT_AUTH server=$SERVER_AUTH"; exit 1 ;;
-esac
+if [ "$CLIENT_DIGEST" = "$SERVER_DIGEST" ]; then
+    echo "PASS REALITY AuthKey 摘要一致（SHA256前16字节摘要 ${SERVER_DIGEST}）"
+else
+    echo "FAIL AuthKey 摘要不一致 client=$CLIENT_DIGEST server=$SERVER_DIGEST"; exit 1
+fi
 
 run_test "vision + 1MB 回显 + Direct 切换（内层 TLS 形态）" direct \
     "${COMMON[@]}" "$UUID_VISION" vision 127.0.0.1 "$FAKE_PORT" 1048576 127.0.0.1 records

@@ -29,8 +29,6 @@ cd "$(dirname "$0")/.."
 source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/shadowquic-datagram-selftest"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 mkdir -p "$D"
 
@@ -84,8 +82,7 @@ run_timeout() { # seconds cmd...
     wait "$pid"
 }
 
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -framework Security 
 command -v go >/dev/null 2>&1 || fail "缺少 go"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
 
@@ -97,14 +94,7 @@ GO_TCP_ECHO_PORT=$(free_tcp_port)
 RELAY_UPSTREAM_PORT=9
 
 info "编译 ShadowQuic 自检探针（生产代码 + SwiftQUIC）"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-cat > "$D/bridge.h" <<'H'
-#import "QUICTLSBridge.h"
-H
 swiftc -O -swift-version 5 -parse-as-library \
-    -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
@@ -124,11 +114,9 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     ne/Proxy/ShadowQUIC/ShadowQUICClient.swift ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift \
     ne/Proxy/ShadowQUIC/ShadowQUICUDPTransport.swift \
-    Tools/ShadowQUICDatagramTest.swift "$D/QUICTLSBridge.o" \
-    -F "$FWDIR" -framework SDPTransport -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" \
+    Tools/ShadowQUICDatagramTest.swift  \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
-    -o "$D/probe"
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$D/probe"
 BIN="$D/probe"
 
 info "编译最小 JLS 服务端（负向：未启用 DATAGRAM）"

@@ -78,6 +78,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                                   completion: (any Hysteria2StreamHandle?, Error?) -> Void)] = []
     private var pendingUDP: [(any Hysteria2UDPHandle?, Error?) -> Void] = []
     private var sessions: [UInt32: Hysteria2SwiftUDPSession] = [:]
+    /// 已交给上层、尚未取消的 TCP 流；有打开的空闲流时不能把连接关闭误判成无活跃工作。
+    private var activeStreamHandles: Set<ObjectIdentifier> = []
     private var nextSessionID: UInt32
 
     /// 待发 UDP 数据报：`sendUDP` 只入队，drain 到客户端 queue 后统一构造帧并发送。
@@ -199,7 +201,10 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         config.maxDatagramSize = maxDatagramSize
         config.idleTimeout = 30
         config.keepAliveInterval = 10
-        config.keepAliveMaxIdle = 60
+        // UDPFlow 默认给 443 端口 UDP 长流 120s 空闲超时（UDPTimeoutConfig.quic）。
+        // 保活窗口必须覆盖它：若 60s 就停止保活，连接会在 UDP 会话被回收前
+        // 因 QUIC 空闲回收而关闭，触发会话内的 E 级错误。
+        config.keepAliveMaxIdle = 120
         if upBps > 0 {
             config.congestionControl = .brutal
             config.brutalTXRate = upBps * 8
@@ -229,11 +234,13 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             if case .closed = state {
                 self.queue.async {
                     guard !self.cancelled, self.failure == nil else { return }
+                    let closeReason = self.connection?.closeReason
+                    let isGracefulClose = (closeReason as? QUICError)?.isGracefulClose == true
                     // 保留关闭原因（例如服务端拒绝客户端证书的 TLS alert
                     // 116），不能把它糊成「QUIC 连接已关闭」。
-                    let reason = self.connection?.closeReason.map { "\($0)" }
+                    let reason = closeReason.map { "\($0)" }
                         ?? "QUIC 连接已关闭"
-                    self.fail(DialerError.transport(reason))
+                    self.fail(DialerError.transport(reason), isNormalClose: isGracefulClose)
                 }
             }
         }
@@ -409,7 +416,17 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         }
         let raw = connection.openStream()
         let handle = Hysteria2SwiftStreamHandle(raw: raw, queue: queue)
-        handle.begin(host: host, port: targetPort, completion: completion)
+        let handleID = ObjectIdentifier(handle)
+        activeStreamHandles.insert(handleID)
+        handle.onCancel = { [weak self] in
+            self?.queue.async { self?.activeStreamHandles.remove(handleID) }
+        }
+        handle.begin(host: host, port: targetPort) { [weak self] stream, error in
+            if stream == nil {
+                self?.activeStreamHandles.remove(handleID)
+            }
+            completion(stream, error)
+        }
     }
 
     private func createUDPSessionNow(_ completion: @escaping (any Hysteria2UDPHandle?, Error?) -> Void) {
@@ -434,11 +451,14 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 
     // MARK: - 失败 / 关闭
 
-    private func fail(_ error: Error) {
+    private func fail(_ error: Error, isNormalClose: Bool = false) {
         if DispatchQueue.getSpecific(key: Hysteria2SwiftClient.queueKey) == nil {
-            queue.async { self.fail(error) }
+            queue.async { self.fail(error, isNormalClose: isNormalClose) }
             return
         }
+        let wasReady = ready
+        let hadActiveWork = !pendingStreams.isEmpty || !pendingUDP.isEmpty
+            || !sessions.isEmpty || !activeStreamHandles.isEmpty
         if failure == nil { failure = error }
         stateLock.lock()
         stateUsable = false
@@ -453,9 +473,10 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         let udpRequests = pendingUDP
         pendingUDP.removeAll()
         for completion in udpRequests { completion(nil, error) }
-        failPendingUDPDatagrams(error)
+        let failedDatagrams = failPendingUDPDatagrams(error)
         for session in sessions.values { session.closeFromClient() }
         sessions.removeAll()
+        activeStreamHandles.removeAll()
         let conn = connection
         connection = nil
         datagrams = nil
@@ -464,18 +485,24 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         let invalidated = onInvalidated
         onInvalidated = nil
         conn?.close()
-        Hysteria2SwiftLog.log("失败 \(error)")
+        if isNormalClose && wasReady && !hadActiveWork && failedDatagrams == 0 {
+            Hysteria2SwiftLog.log(.verbose, "连接正常关闭：\(error)")
+        } else {
+            Hysteria2SwiftLog.log("失败 \(error)")
+        }
         invalidated?()
     }
 
     /// 连接失败/关闭时把尚未 drain 的 UDP 数据报 completion 全部收尾，
     /// 否则排队中的数据报会永远没有回调（UDPFlow 的发送等待会泄漏）。
-    private func failPendingUDPDatagrams(_ error: Error) {
+    @discardableResult
+    private func failPendingUDPDatagrams(_ error: Error) -> Int {
         udpSendLock.lock()
         let pending = pendingUDPDatagrams
         pendingUDPDatagrams.removeAll(keepingCapacity: true)
         udpSendLock.unlock()
         for item in pending { item.completion(error) }
+        return pending.count
     }
 
     private func shutdown() {
@@ -489,6 +516,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         hopTimer = nil
         for session in sessions.values { session.closeFromClient() }
         sessions.removeAll()
+        activeStreamHandles.removeAll()
         let error = DialerError.transport("Hysteria2 客户端已关闭")
         let streams = pendingStreams
         pendingStreams.removeAll()
@@ -514,7 +542,15 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             guard let self else { return }
             self.queue.async {
                 if let error {
-                    Hysteria2SwiftLog.log("DATAGRAM 接收结束 \(error)")
+                    // 与 fail() 的 hadActiveWork 口径一致：无活跃工作时才降级，
+                    // 否则同一关闭原因在两处一条 verbose、一条错误级，自相矛盾。
+                    if (error as? QUICError)?.isGracefulClose == true, self.sessions.isEmpty,
+                       self.activeStreamHandles.isEmpty, self.pendingStreams.isEmpty,
+                       self.pendingUDP.isEmpty {
+                        Hysteria2SwiftLog.log(.verbose, "DATAGRAM 连接正常关闭：\(error)")
+                    } else {
+                        Hysteria2SwiftLog.log("DATAGRAM 接收结束 \(error)")
+                    }
                     return
                 }
                 if let data { self.handleDatagram(data) }
@@ -803,6 +839,12 @@ enum Hysteria2SwiftLog {
         guard trace else { return }
         FileHandle.standardError.write(Data(("[hy2-swift] " + message + "\n").utf8))
     }
+
+    static func log(_ level: Diag.Level, _ message: String) {
+        Diag.log(level, "hysteria", "swift: \(message)")
+        guard trace else { return }
+        FileHandle.standardError.write(Data(("[hy2-swift] " + message + "\n").utf8))
+    }
 }
 
 /// Hysteria2 的包连接层混淆（salamander/gecko），直接复用 C++ 实现。
@@ -839,6 +881,9 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
     private var failure: Error?
 
     var failureHandler: ((Error) -> Void)?
+    /// 上层取消这条流时通知客户端；失败路径由 relay 关闭后调用 `cancel()` 统一收尾，
+    /// 这样连接线程关闭全部流时不会抢在客户端判定活跃工作之前扣减计数。
+    var onCancel: (() -> Void)?
 
     init(raw: SwiftQUICStream, queue: DispatchQueue) {
         self.raw = raw
@@ -847,6 +892,12 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
             guard let self else { return }
             self.queue.async { self.fail(error) }
         }
+    }
+
+    deinit {
+        // 上层直接释放未 cancel 的流时靠 deinit 回收登记；正常路径的
+        // cancel/onCancel 先行时这里只是重复移除。
+        onCancel?()
     }
 
     func begin(host: String, port: UInt16,
@@ -1027,7 +1078,10 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
     }
 
     func finishSend() { raw.finishSend() }
-    func cancel() { raw.cancel() }
+    func cancel() {
+        raw.cancel()
+        onCancel?()
+    }
 }
 
 /// Hysteria2 UDP 会话：从客户端 DATAGRAM 循环收消息，按 sessionID 分发。

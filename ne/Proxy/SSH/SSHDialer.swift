@@ -4,7 +4,9 @@ import Foundation
 ///
 /// 配置与 mihomo 的 ssh 出站一致：
 ///   server / port / username / password / private-key /
-///   private-key-passphrase / host-key / host-key-algorithms
+///   private-key-passphrase / host-key / host-key-algorithms / skipVerify
+///
+/// host-key 默认必填；仅 `skipVerify=true` 显式放行空 host-key（并跳过公钥校验）。
 ///
 /// 一条流对应一条独立的 SSH 会话：握手、认证后开一条 `direct-tcpip`
 /// 通道，通道字节交给 `SSHClient` 的 I/O 线程。不共享会话是有意的——
@@ -34,6 +36,7 @@ final class SSHDialer: ProxyDialer, @unchecked Sendable {
     private let passphrase: String
     private let hostKeys: [String]
     private let hostKeyAlgorithms: [String]
+    private let skipVerify: Bool
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -47,6 +50,7 @@ final class SSHDialer: ProxyDialer, @unchecked Sendable {
         passphrase = config["private-key-passphrase"] ?? ""
         hostKeys = Self.splitList(config["host-key"])
         hostKeyAlgorithms = Self.splitList(config["host-key-algorithms"])
+        skipVerify = config.bool("skipVerify")
     }
 
     /// 配置里的列表字段在界面/订阅里都是逗号分隔的字符串。
@@ -76,6 +80,11 @@ final class SSHDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("ssh 需要 password 或 private-key")))
             return
         }
+        guard !hostKeys.isEmpty || skipVerify else {
+            completion(.failure(DialerError.badConfig(
+                "ssh 需要 host-key（服务端公钥）；确需跳过校验请在节点选项里显式开启 skipVerify")))
+            return
+        }
 
         let resolvedKey: String?
         if privateKey.isEmpty {
@@ -98,6 +107,7 @@ final class SSHDialer: ProxyDialer, @unchecked Sendable {
                                passphrase: passphrase.isEmpty ? nil : passphrase,
                                hostKeys: hostKeys.isEmpty ? nil : hostKeys,
                                hostKeyAlgorithms: hostKeyAlgorithms.isEmpty ? nil : hostKeyAlgorithms,
+                               skipVerify: skipVerify,
                                connectTimeout: 8)
         client.connect(toHost: host, port: targetPort) { [weak client] error in
             guard let client else {

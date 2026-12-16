@@ -35,7 +35,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/anytls-ech"
-FW="$SELFTEST_TRANSPORT_FW"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
@@ -92,29 +91,16 @@ wait_for_log() { # file pattern label
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
-[ -f "$FW/SDPTransport.framework/SDPTransport" ] \
-    || fail "缺少 SDPTransport：$FW/SDPTransport.framework/SDPTransport"
 
 # ── 编译：生产代码 AnyTLSDialer + BoringTLS（ECH 在 BoringTLS.mm 里）──
 info "编译 AnyTLS ECH 探针（生产 AnyTLSDialer + BoringTLSStream + BoringTLS.mm）"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          "${SELFTEST_INCLUDES[@]}"
-          -I "$FW/SDPTransport.framework/Headers")
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Core/BoringTLS.mm \
-    -o "$D/obj/BoringTLS.o" || fail "BoringTLS.mm 编译失败"
 # AnyTLSDialer 的 shadow-tls/restls/jls 选项类型依赖 RealityTLS 的 plain 模式。
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
-    -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
-    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
-    -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
-    -import-objc-header Tools/TLSCoreSelfTest/bridge.h \
+    -I ne  "${SELFTEST_INCLUDES[@]}" \
     Tools/AnyTLSSelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
@@ -127,11 +113,8 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
     ne/Merged/Core/Diag.swift \
-    "$D/obj/BoringTLS.o" "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
-    -framework Network -framework Security -framework Foundation -lc++ \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -o "$BIN" || fail "AnyTLS ECH 探针编译失败"
+    -framework Network -framework Security -framework Foundation  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$BIN" || fail "AnyTLS ECH 探针编译失败"
 
 # ── 端口 / 证书 / ECH keypair ────────────────────────────────────────
 info "生成自签证书与 ECH keypair（mihomo generate ech-keypair）"

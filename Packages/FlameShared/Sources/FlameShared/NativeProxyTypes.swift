@@ -46,7 +46,7 @@ public enum NativeProxyTypes {
         .init(type: "hysteria2", title: "Hysteria 2",
               hint: "QUIC：填 server / port / password；可选 obfs=salamander/gecko、ports 端口跳跃"),
         .init(type: "ssh", title: "SSH",
-              hint: "填 server / port / username，password 或 private-key 二选一"),
+              hint: "填 server / port / username，password 或 private-key 二选一；host-key 必填（或显式开启 skipVerify）"),
         .init(type: "snell", title: "Snell",
               hint: "填 server / port / psk；原生支持 version=1–5 plain 与 v6 unshaped"),
         .init(type: "sdp", title: "SDP",

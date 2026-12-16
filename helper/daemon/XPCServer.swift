@@ -21,9 +21,9 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, 
     private let listener: NSXPCListener
     private weak var handler: HelperControlHandler?
 
-    /// 严格签名要求：TeamID == KLU8GF65GP 且 BundleID 为 Flame 主程序或 FlameHelperApp。
+    /// 严格签名要求：TeamID == KLU8GF65GP 且 BundleID 为 Flame 主程序。
     static let clientRequirementString =
-        "anchor apple generic and certificate leaf[subject.OU] = \"\(FlameHelperConstants.teamID)\" and (identifier \"com.alick.flame\" or identifier \"com.alick.flame.helper.app\")"
+        "anchor apple generic and certificate leaf[subject.OU] = \"\(FlameHelperConstants.teamID)\" and identifier \"com.alick.flame\""
 
     init(handler: HelperControlHandler) {
         self.handler = handler

@@ -29,7 +29,7 @@ final class TSDERPClient: @unchecked Sendable {
 
     private let queue: DispatchQueue
     private let lock = NSLock()
-    private var conn: NWConnection?
+    private var conn: ManagedNWConnection?
     private var recvBuf = Data()
     private var recvOffset = 0
     private var upgraded = false
@@ -71,6 +71,7 @@ final class TSDERPClient: @unchecked Sendable {
                onPacket: @escaping (Data, Data) -> Void,
                onPeerGone: ((Data) -> Void)? = nil,
                onDisconnect: @escaping (Error?) -> Void) {
+        stop()
         lock.lock()
         self.onReady = onReady
         self.onPacket = onPacket
@@ -129,19 +130,28 @@ final class TSDERPClient: @unchecked Sendable {
         tcp.noDelay = true
         let params = NWParameters(tls: tls, tcp: tcp)
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: dialHost)
-        let c = NWConnection(host: NWEndpoint.Host(dialHost), port: nwPort, using: params)
-        lock.lock(); self.conn = c; lock.unlock()
+        let c = ManagedNWConnection(host: NWEndpoint.Host(dialHost), port: nwPort, using: params)
+        lock.lock()
+        // 解锁构造连接期间若并发 stop() 已置位，赋值窗口内收割不到新连接，
+        // 必须在此复查并直接关闭尚未启动的连接，避免孤儿连接。
+        if stopped {
+            lock.unlock()
+            c.close()
+            return
+        }
+        self.conn = c
+        lock.unlock()
 
-        c.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self, let c else { return }
             switch state {
             case .ready:
                 self.sendHandshake(c)
                 self.readLoop(c)
             case .failed(let err):
-                self.handleClose(err)
+                self.handleClose(err, from: c)
             case .cancelled:
-                self.handleClose(nil)
+                self.handleClose(nil, from: c)
             default:
                 break
             }
@@ -175,7 +185,7 @@ final class TSDERPClient: @unchecked Sendable {
         sendPacketFrame(c, payload: payload, toNodeKey: dstNodeKey, alreadyCounted: true)
     }
 
-    private func sendPacketFrame(_ c: NWConnection, payload: Data, toNodeKey dstNodeKey: Data, alreadyCounted: Bool) {
+    private func sendPacketFrame(_ c: ManagedNWConnection, payload: Data, toNodeKey dstNodeKey: Data, alreadyCounted: Bool) {
         var body = Data(capacity: 32 + payload.count)
         body.append(dstNodeKey)
         body.append(payload)
@@ -184,53 +194,72 @@ final class TSDERPClient: @unchecked Sendable {
 
     func stop() {
         lock.lock()
-        if stopped { lock.unlock(); return }
+        // 已 stopped 时仍须收割 conn/keepAliveTimer：start() 赋值窗口内并发的
+        // stop() 可能在 stopped 已置位后留下未关闭的连接引用。
         stopped = true
         ready = false
         let c = conn; conn = nil
         let t = keepAliveTimer; keepAliveTimer = nil
         pendingFrames.removeAll()
-        onReady = nil; onPacket = nil; onDisconnect = nil
+        inFlightSends = 0
+        onReady = nil; onPacket = nil; onPeerGone = nil; onDisconnect = nil
         lock.unlock()
 
         t?.cancel()
-        c?.cancel()
+        c?.close()
     }
 
-    private func sendHandshake(_ c: NWConnection) {
+    private func sendHandshake(_ c: ManagedNWConnection) {
         let req = "GET /derp HTTP/1.1\r\nHost: \(host)\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\n"
-        c.send(content: Data(req.utf8), completion: .contentProcessed { _ in })
+        c.send(content: Data(req.utf8), completion: .contentProcessed { [weak self, weak c] error in
+            guard let self, let c, let error else { return }
+            self.handleClose(error, from: c)
+        })
     }
 
-    private func readLoop(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+    private func readLoop(_ c: ManagedNWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self, weak c] data, _, isComplete, error in
+            guard let self, let c, !c.isClosed else { return }
             if let data, !data.isEmpty {
-                self.processIncoming(data, conn: c)
+                guard self.processIncoming(data, conn: c) else { return }
             }
             if let error {
-                self.handleClose(error)
+                self.handleClose(error, from: c)
                 return
             }
             if isComplete {
-                self.handleClose(nil)
+                self.handleClose(nil, from: c)
                 return
             }
             self.readLoop(c)
         }
     }
 
-    private func processIncoming(_ chunk: Data, conn c: NWConnection) {
+    /// 返回 false 表示本次读取已触发关闭（例如升级被拒），调用方不得继续读取。
+    @discardableResult
+    private func processIncoming(_ chunk: Data, conn c: ManagedNWConnection) -> Bool {
+        guard isCurrent(c) else { return false }
         recvBuf.append(chunk)
         if !upgraded {
             let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
-            guard let range = recvBuf.range(of: sep, in: recvOffset..<recvBuf.endIndex) else { return }
+            guard let range = recvBuf.range(of: sep, in: recvOffset..<recvBuf.endIndex) else {
+                // 升级响应头无上限会让 recvBuf 无界增长；超出上限按升级拒绝收口。
+                if recvBuf.count - recvOffset > 8192 {
+                    handleClose(NSError(domain: "TSRelay", code: 102,
+                                        userInfo: [NSLocalizedDescriptionKey: "relay upgrade header too large"]), from: c)
+                    return false
+                }
+                return true
+            }
             let headerBytes = recvBuf.subdata(in: recvOffset..<range.lowerBound)
             let headerStr = String(data: headerBytes, encoding: .utf8) ?? ""
             recvOffset = range.upperBound
             guard headerStr.contains(" 101 ") else {
-                handleClose(NSError(domain: "TSRelay", code: 101, userInfo: [NSLocalizedDescriptionKey: "relay upgrade rejected"]))
-                return
+                let status = headerStr.components(separatedBy: "\r\n").first ?? ""
+                let message = status.isEmpty ? "relay upgrade rejected" : "relay upgrade rejected: \(status)"
+                handleClose(NSError(domain: "TSRelay", code: 101,
+                                    userInfo: [NSLocalizedDescriptionKey: message]), from: c)
+                return false
             }
             upgraded = true
         }
@@ -242,6 +271,13 @@ final class TSDERPClient: @unchecked Sendable {
                     | (UInt32(recvBuf[base + 2]) << 16)
                     | (UInt32(recvBuf[base + 3]) << 8)
                     | UInt32(recvBuf[base + 4])
+            // DERP 帧长上限：IP 包至多 65535 字节，1 MiB 留足余量；超限说明对端
+            // 字节流已失步，继续等待只会让 recvBuf 无界累积。
+            guard len <= 1_048_576 else {
+                handleClose(NSError(domain: "TSRelay", code: 103,
+                                    userInfo: [NSLocalizedDescriptionKey: "DERP frame too large: \(len)"]), from: c)
+                return false
+            }
             let total = 5 + Int(len)
             guard recvBuf.count - recvOffset >= total else { break }
             let payload = Data(recvBuf[(base + 5)..<(base + total)])
@@ -256,9 +292,10 @@ final class TSDERPClient: @unchecked Sendable {
             recvBuf.removeSubrange(0..<recvOffset)
             recvOffset = 0
         }
+        return true
     }
 
-    private func handleFrame(type: UInt8, payload: Data, conn c: NWConnection) {
+    private func handleFrame(type: UInt8, payload: Data, conn c: ManagedNWConnection) {
         switch type {
         case Self.frameServerKey:
             guard payload.count >= 40, payload.prefix(8) == Self.serverKeyPrefix else { return }
@@ -319,7 +356,7 @@ final class TSDERPClient: @unchecked Sendable {
         }
     }
 
-    private func sendClientInfo(conn c: NWConnection, serverPub: Data) {
+    private func sendClientInfo(conn c: ManagedNWConnection, serverPub: Data) {
         guard let shared = try? TSNaClBox.sharedKey(myPrivate: nodeKey, peerPublic: serverPub) else { return }
         let infoJSON = Data("{\"version\":2,\"canAckPings\":true}".utf8)
         let nonce = WGCrypto.randomBytes(24)
@@ -332,7 +369,8 @@ final class TSDERPClient: @unchecked Sendable {
         sendFrame(c, type: Self.frameClientInfo, payload: body)
     }
 
-    private func sendFrame(_ c: NWConnection, type: UInt8, payload: Data, countInFlight: Bool = false) {
+    private func sendFrame(_ c: ManagedNWConnection, type: UInt8, payload: Data, countInFlight: Bool = false) {
+        guard !c.isClosed else { return }
         var frame = Data(capacity: 5 + payload.count)
         frame.append(type)
         let len = UInt32(payload.count)
@@ -350,11 +388,11 @@ final class TSDERPClient: @unchecked Sendable {
         })
     }
 
-    private func startKeepAlive(_ c: NWConnection) {
+    private func startKeepAlive(_ c: ManagedNWConnection) {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 30, repeating: 30)
         t.setEventHandler { [weak self, weak c] in
-            guard let self, let c else { return }
+            guard let self, let c, !c.isClosed else { return }
             self.sendFrame(c, type: Self.frameKeepAlive, payload: Data())
         }
         lock.lock()
@@ -364,16 +402,36 @@ final class TSDERPClient: @unchecked Sendable {
         t.resume()
     }
 
-    private func handleClose(_ error: Error?) {
+    private func isCurrent(_ c: ManagedNWConnection) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return conn === c
+    }
+
+    /// 终止当前连接。`from` 非 nil 时只处理当前连接的回调，旧连接的迟到事件不会影响重连后的新会话。
+    private func handleClose(_ error: Error?, from c: ManagedNWConnection? = nil) {
         lock.lock()
-        if stopped { lock.unlock(); return }
+        if let c, conn !== c {
+            lock.unlock()
+            return
+        }
+        if stopped {
+            lock.unlock()
+            return
+        }
         stopped = true
         ready = false
+        upgraded = false
         let t = keepAliveTimer; keepAliveTimer = nil
+        let oldConn = conn; conn = nil
         let cb = onDisconnect; onDisconnect = nil
-        conn = nil
+        onReady = nil; onPacket = nil; onPeerGone = nil
+        pendingFrames.removeAll()
+        inFlightSends = 0
+        recvBuf.removeAll(keepingCapacity: false)
+        recvOffset = 0
         lock.unlock()
         t?.cancel()
+        oldConn?.close()
         cb?(error)
     }
 }

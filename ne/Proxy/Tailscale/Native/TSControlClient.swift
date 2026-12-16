@@ -47,7 +47,7 @@ final class TSControlClient: @unchecked Sendable {
     private var eventHandler: (@Sendable (Event) -> Void)?
 
     // 控制面长连接与 HTTP/2 状态
-    private var conn: NWConnection?
+    private var conn: ManagedNWConnection?
     private var noiseSession: TSNoiseSession?
     private var pendingHandshake: TSNoiseSession.PendingHandshake?
     private var rawRxBuffer = Data()
@@ -82,6 +82,9 @@ final class TSControlClient: @unchecked Sendable {
     private var registerInFlight = false
     private var reconnectAttempt = 0
     private var retryAfterDelay: TimeInterval? = nil
+    /// 每次 scheduleReconnect/stop/start 递增；asyncAfter 回调只认当前代次，
+    /// 避免并发失败路径重复拉起连接、stop 后的旧定时器在再次 start 时复活。
+    private var reconnectGeneration: UInt64 = 0
 
     init(stateStore: TSStateStore, config: Config) {
         self.stateStore = stateStore
@@ -113,11 +116,13 @@ final class TSControlClient: @unchecked Sendable {
     }
 
     func start(onEvent: @escaping @Sendable (Event) -> Void) {
+        TSMetrics.register()
         let cachedMap: NetMapSnapshot? = stateStore.isLoggedIn ? stateStore.loadNetMapCache() : nil
         lock.lock()
         eventHandler = onEvent
         running = true
         reconnectAttempt = 0
+        reconnectGeneration &+= 1
         retryAfterDelay = nil
         if let cachedMap, !cachedMap.selfIPs.isEmpty {
             netMap = cachedMap
@@ -211,6 +216,7 @@ final class TSControlClient: @unchecked Sendable {
     func stop() {
         lock.lock()
         running = false
+        reconnectGeneration &+= 1
         let c = conn; conn = nil
         noiseSession = nil
         pendingHandshake = nil
@@ -220,7 +226,7 @@ final class TSControlClient: @unchecked Sendable {
         streamBodies.removeAll()
         backendState = "Stopped"
         lock.unlock()
-        c?.cancel()
+        c?.close()
         for (_, cb) in cbs {
             cb(.failure(WGError.invalidConfig("TSControlClient 已停止")))
         }
@@ -291,12 +297,12 @@ final class TSControlClient: @unchecked Sendable {
         } else {
             params = NWParameters.tcp
         }
-        let c = NWConnection(
+        let c = ManagedNWConnection(
             to: .hostPort(host: .init(host), port: .init(rawValue: port) ?? .https),
             using: params
         )
         lock.lock()
-        self.conn?.cancel()
+        let previous = self.conn
         self.conn = c
         self.pendingHandshake = pending
         self.noiseSession = nil
@@ -310,9 +316,10 @@ final class TSControlClient: @unchecked Sendable {
         self.mapStreamID = nil
         self.mapFrameBuffer.removeAll()
         lock.unlock()
+        previous?.close()
 
-        c.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            guard let self, let c, self.isCurrentConnection(c) else { return }
             switch state {
             case .ready:
                 let hsB64 = init101.base64EncodedString()
@@ -326,12 +333,17 @@ final class TSControlClient: @unchecked Sendable {
                     "", ""
                 ]
                 let req = lines.joined(separator: "\r\n")
-                c.send(content: Data(req.utf8), completion: .contentProcessed { [weak self] err in
-                    if let err { self?.scheduleReconnect(reason: "ts2021 发送升级头失败: \(err.localizedDescription)") }
+                c.send(content: Data(req.utf8), completion: .contentProcessed { [weak self, weak c] err in
+                    if let err {
+                        guard let self, let c, self.isCurrentConnection(c) else { return }
+                        self.scheduleReconnect(reason: "ts2021 发送升级头失败: \(err.localizedDescription)")
+                    }
                 })
                 self.receiveRawLoop(c)
             case .failed(let err):
                 self.scheduleReconnect(reason: "ts2021 连接失败: \(err.localizedDescription)")
+            case .cancelled:
+                self.scheduleReconnect(reason: "ts2021 连接被取消")
             default:
                 break
             }
@@ -339,13 +351,19 @@ final class TSControlClient: @unchecked Sendable {
         c.start(queue: queue)
     }
 
-    private func receiveRawLoop(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
-            guard let self else { return }
+    private func isCurrentConnection(_ c: ManagedNWConnection) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running && conn === c
+    }
+
+    private func receiveRawLoop(_ c: ManagedNWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak c] data, _, isComplete, err in
+            guard let self, let c, self.isCurrentConnection(c) else { return }
             if let data, !data.isEmpty {
                 self.handleRawBytes(data, conn: c)
             }
             if let err {
+                guard self.isCurrentConnection(c) else { return }
                 self.scheduleReconnect(reason: "ts2021 读取错误: \(err.localizedDescription)")
                 return
             }
@@ -353,14 +371,11 @@ final class TSControlClient: @unchecked Sendable {
                 self.scheduleReconnect(reason: "ts2021 连接被远端关闭")
                 return
             }
-            self.lock.lock()
-            let active = self.running && self.conn === c
-            self.lock.unlock()
-            if active { self.receiveRawLoop(c) }
+            if self.isCurrentConnection(c) { self.receiveRawLoop(c) }
         }
     }
 
-    private func handleRawBytes(_ data: Data, conn c: NWConnection) {
+    private func handleRawBytes(_ data: Data, conn c: ManagedNWConnection) {
         rawRxBuffer.append(data)
 
         // Step A: 解析 HTTP 101 Switching Protocols
@@ -413,7 +428,7 @@ final class TSControlClient: @unchecked Sendable {
 
     // MARK: - 2. 轻量 HTTP/2 over Noise + /machine/register & /machine/map
 
-    private func startHTTP2AndRegister(conn c: NWConnection, session: TSNoiseSession) {
+    private func startHTTP2AndRegister(conn c: ManagedNWConnection, session: TSNoiseSession) {
         // 发送 HTTP/2 Client Preface + 空 SETTINGS 帧
         var preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         preface.append(makeH2Frame(type: 0x04, flags: 0x00, streamID: 0, payload: Data()))
@@ -651,7 +666,7 @@ final class TSControlClient: @unchecked Sendable {
         return id
     }
 
-    private func postH2JSON(path: String, body: Data, conn c: NWConnection, session: TSNoiseSession,
+    private func postH2JSON(path: String, body: Data, conn c: ManagedNWConnection, session: TSNoiseSession,
                             method: String = "POST",
                             completion: @escaping @Sendable (Result<Data, Error>) -> Void) {
         let sid = allocateStreamID()
@@ -660,7 +675,7 @@ final class TSControlClient: @unchecked Sendable {
         sendH2Post(streamID: sid, path: path, body: body, conn: c, session: session, method: method)
     }
 
-    private func sendH2Post(streamID: UInt32, path: String, body: Data, conn c: NWConnection, session: TSNoiseSession,
+    private func sendH2Post(streamID: UInt32, path: String, body: Data, conn c: ManagedNWConnection, session: TSNoiseSession,
                             method: String = "POST") {
         // HPACK 无索引字面量编码（静态表索引 + 字面量）
         let authority = currentHost.isEmpty ? "unused" : currentHost
@@ -692,7 +707,7 @@ final class TSControlClient: @unchecked Sendable {
         sendOverNoise(frames, conn: c, session: session)
     }
 
-    private func handleH2Bytes(_ data: Data, conn c: NWConnection, session: TSNoiseSession) {
+    private func handleH2Bytes(_ data: Data, conn c: ManagedNWConnection, session: TSNoiseSession) {
         h2RxBuffer.append(data)
         // 协议首帧可选携带 9 字节 EarlyNoise 头（0xFF 0xFF 0xFF 'T' 'S' + 4B 大端长度）及 JSON 载荷，需先剥离再做 HTTP/2 解帧
         if !earlyPayloadChecked {
@@ -1158,7 +1173,7 @@ final class TSControlClient: @unchecked Sendable {
         }
     }
 
-    private func sendOverNoise(_ plaintext: Data, conn c: NWConnection, session: TSNoiseSession) {
+    private func sendOverNoise(_ plaintext: Data, conn c: ManagedNWConnection, session: TSNoiseSession) {
         guard let wire = try? session.sealRecords(plaintext) else { return }
         c.send(content: wire, completion: .contentProcessed { _ in })
     }
@@ -1235,17 +1250,25 @@ final class TSControlClient: @unchecked Sendable {
         registerInFlight = false
         let attempt = reconnectAttempt
         reconnectAttempt = min(attempt + 1, 6)
+        reconnectGeneration &+= 1
+        let generation = reconnectGeneration
         let serverDelay = retryAfterDelay
         retryAfterDelay = nil
         lock.unlock()
-        old?.cancel()
+        old?.close()
+        TSMetrics.controlReconnect()
         emit(.error(reason))
         // 指数退避 + 抖动（1s → 2s → 4s → 8s → 16s → 30s），若服务端返回 Retry-After 则取较大值
         let baseDelay = min(30.0, pow(2.0, Double(attempt)))
         let jitter = Double.random(in: 0...0.5)
         let delay = max(baseDelay + jitter, serverDelay ?? 0)
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.connectControlPlane()
+            guard let self else { return }
+            self.lock.lock()
+            let isCurrent = self.reconnectGeneration == generation
+            self.lock.unlock()
+            guard isCurrent else { return }
+            self.connectControlPlane()
         }
     }
 

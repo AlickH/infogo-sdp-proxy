@@ -134,6 +134,9 @@ enum HPACKEncoder {
 
 /// HPACK 解码器：静态表 + 动态表（服务端 hyper-h2 会做增量索引）。
 final class HPACKDecoder {
+    private static let maxStringBytes = 64 * 1024
+    private static let maxFieldBytes = 128 * 1024
+
     private struct Entry {
         let name: String
         let value: String
@@ -149,6 +152,9 @@ final class HPACKDecoder {
         var fields: [(String, String)] = []
         var decodedBytes = 0
         func appendField(_ name: String, _ value: String) throws {
+            guard name.utf8.count + value.utf8.count <= Self.maxFieldBytes else {
+                throw HTTP2Error.protocolViolation("HPACK 单字段长度超过上限")
+            }
             decodedBytes += name.utf8.count + value.utf8.count + 32
             guard decodedBytes <= 262_144 else {
                 throw HTTP2Error.protocolViolation("HPACK 头部总长度超限")
@@ -165,11 +171,11 @@ final class HPACKDecoder {
                 let index = try reader.integer(prefixBits: 6)
                 let name: String
                 if index == 0 {
-                    name = try reader.string()
+                    name = try readString(&reader)
                 } else {
                     name = try lookup(index).0
                 }
-                let value = try reader.string()
+                let value = try readString(&reader)
                 try appendField(name, value)
                 insert(name: name, value: value)
             } else if first & 0x20 != 0 {
@@ -184,14 +190,45 @@ final class HPACKDecoder {
                 let index = try reader.integer(prefixBits: 4)
                 let name: String
                 if index == 0 {
-                    name = try reader.string()
+                    name = try readString(&reader)
                 } else {
                     name = try lookup(index).0
                 }
-                try appendField(name, try reader.string())
+                try appendField(name, try readString(&reader))
             }
         }
         return fields
+    }
+
+    /// 在解码字符串前限制长度前缀，Huffman 解码后再限制实际展开字节数，
+    /// 避免单个字段/字符串把内存撑大；编码块本身另受 256 KiB 帧块上限约束。
+    private func readString(_ reader: inout HTTPFieldReader) throws -> String {
+        guard let first = reader.peek() else { throw HTTPFieldError.truncated }
+        let huffman = first & 0x80 != 0
+        let length = try reader.integer(prefixBits: 7)
+        guard length <= UInt64(Self.maxStringBytes) else {
+            throw HTTP2Error.protocolViolation(
+                "HPACK 字符串长度 \(length) 超过 \(Self.maxStringBytes) 字节上限")
+        }
+        let bytes = try reader.take(Int(length))
+        let decoded: Data
+        if huffman {
+            do {
+                decoded = try QUICHuffman.decode(bytes)
+            } catch {
+                throw HTTPFieldError.huffman
+            }
+            guard decoded.count <= Self.maxStringBytes else {
+                throw HTTP2Error.protocolViolation(
+                    "HPACK Huffman 解码长度 \(decoded.count) 超过上限")
+            }
+        } else {
+            decoded = bytes
+        }
+        guard let text = String(data: decoded, encoding: .utf8) else {
+            throw HTTPFieldError.invalidUTF8
+        }
+        return text
     }
 
     private func lookup(_ index: UInt64) throws -> (String, String) {

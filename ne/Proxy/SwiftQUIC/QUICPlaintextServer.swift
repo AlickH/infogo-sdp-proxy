@@ -35,7 +35,7 @@ final class QUICPlaintextServer: @unchecked Sendable {
         self.requestedPort = port
         var configuration = configuration
         configuration.plaintext = true
-        var resetToken = [UInt8](QUICRandomBytes(16))
+        var resetToken = [UInt8](quicRandomBytes(16))
         if resetToken.count != 16 {
             resetToken = (0..<16).map { _ in UInt8.random(in: 0...255) }
         }
@@ -172,7 +172,9 @@ final class QUICPlaintextServer: @unchecked Sendable {
         init(connection: NWConnection, server: QUICPlaintextServer) {
             self.connection = connection
             self.server = server
-            self.path = QUICPath(connection: connection, ownsTransport: false)
+            // ServerPeer 持有监听器交出的 NWConnection 并负责 cancel；QUICPath 只借用这条共享路径。
+            self.path = QUICPath(connection: ManagedNWConnection(connection, ownsConnection: false),
+                                 ownsTransport: false)
             self.remoteDescription = "quic://\(connection.endpoint) (inbound)"
             if case let .hostPort(host, port) = connection.endpoint {
                 self.remoteHost = "\(host)"

@@ -28,14 +28,6 @@ WORK="$ROOT/build/ws-grpc"
 mkdir -p "$WORK"
 
 # JLS.swift（VLESS/Trojan 的 jls-opts）用 QUICTLSBridge 的 AES-256-GCM。
-FW="$SELFTEST_TRANSPORT_FW"
-cat > "$WORK/jls-bridge.h" <<'JLSBRIDGE'
-#import <Foundation/Foundation.h>
-#import "QUICTLSBridge.h"
-JLSBRIDGE
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
-    -I "$FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$WORK/QUICTLSBridge.o"
 
 PY="${PYTHON:-python3}"
 command -v go >/dev/null 2>&1 || { echo "缺少 go 工具链（编译 h2c 服务端）" >&2; exit 1; }
@@ -59,8 +51,6 @@ trap cleanup EXIT
 VLESS_SOURCE="${VLESS_SOURCE:-ne/Proxy/VLESS/VLESSDialer.swift}"
 echo "==> 编译传输层探针（ne/Proxy 真实实现 + ProfileYAML）"
 swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
-    -import-objc-header "$WORK/jls-bridge.h" \
-    -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/WebSocket.swift \
@@ -79,8 +69,8 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     Shared/Profile.swift Shared/ProfileYAML.swift \
     Tools/RealityShadowSelfTestSupport.swift \
     Tools/TransportOptsSelfTest/Support.swift Tools/TransportOptsSelfTest/main.swift \
-    "$WORK/QUICTLSBridge.o" -F "$FW" -framework SDPTransport -framework Network -framework Foundation -framework Security \
-    -Xlinker -rpath -Xlinker "$FW" -lc++ -o "$WORK/transport-opts-selftest"
+       -framework Network -framework Foundation -framework Security \
+      ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$WORK/transport-opts-selftest"
 PROBE="$WORK/transport-opts-selftest"
 
 echo "==> 编译 Go h2c 服务端（仅标准库）"

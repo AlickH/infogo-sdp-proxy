@@ -20,20 +20,49 @@ struct MASQUEIPRequestURI {
 
 func masqueLog(_ message: String) {}
 
-final class HTTP2TLSStream {
-    var handshakeMilliseconds: Double = 0
-    var handshakeHandler: ((Error?) -> Void)?
-    var dataHandler: ((Data) -> Void)?
-    var failureHandler: ((Error) -> Void)?
-    init(host: String, port: UInt16, sni: String?,
-         privateKeyDER: Data?, certificateDER: Data?,
-         pinnedServerKeyDER: Data?, skipVerify: Bool,
-         allowMissingALPN: Bool, queue: DispatchQueue) {}
-    func start() {}
-    func write(_ data: Data, completion: @escaping (Error?) -> Void) { completion(nil) }
-    func close() {}
-}
 
+/// 独立编译 HTTP2Client（携带 `-DBORING_TLS`）时的最小 NWConnectionStream 桩。
+/// 生产实现在 `ne/Proxy/Core/ProxyTransport.swift`，这里只保留 BoringTLSStream
+/// 需要的字节搬运语义；网络仍是真实 NWConnection，不做 mock。
+final class NWConnectionStream: ProxyStream, @unchecked Sendable {
+    private let conn: ManagedNWConnection
+    var onFailure: ((Error) -> Void)?
+
+    init(_ conn: ManagedNWConnection, prefix: Data = Data()) {
+        self.conn = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed(let error):
+                self?.onFailure?(DialerError.transport("\(error)"))
+            case .cancelled:
+                self?.onFailure?(DialerError.transport("连接被取消"))
+            default:
+                break
+            }
+        }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        conn.send(content: data, completion: .contentProcessed { error in
+            completion(error)
+        })
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        conn.receive(minimumIncompleteLength: 1,
+                     maximumLength: max(1, maximumLength)) { data, _, isDone, error in
+            if let error {
+                completion(nil, false, error)
+                return
+            }
+            completion(data, isDone, nil)
+        }
+    }
+
+    func finishSend() {}
+    func cancel() { conn.close() }
+}
 
 /// 明文 h2c 的 H2TLSBridge：只负责 TCP + 字节搬运，帧层全在 HTTP2Client。
 final class PlainH2Bridge: H2TLSBridge, @unchecked Sendable {
@@ -42,6 +71,7 @@ final class PlainH2Bridge: H2TLSBridge, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     var handshakeMilliseconds: Double = 0
+    var negotiatedALPN: String? { nil }
     var handshakeHandler: ((Error?) -> Void)?
     var dataHandler: ((Data) -> Void)?
     var failureHandler: ((Error) -> Void)?

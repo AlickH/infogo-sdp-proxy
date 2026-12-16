@@ -215,6 +215,20 @@ struct CaptureFilter: Equatable, Codable {
     private static let crashReporterSuffixes = [
         ".crashlytics.com", ".sentry.io", ".bugly.qq.com",
         ".umeng.com", ".google-analytics.com", ".doubleclick.net",
+        ".bugsnag.com", ".app-measurement.com", ".app-analytics-services.com",
+        ".appcenter.ms", ".rollbar.com", ".raygun.io", ".instabug.com",
+    ]
+
+    private static let crashReporterHosts = [
+        "crashlytics.com",
+        "sentry.io",
+        "bugsnag.com",
+        "app-measurement.com",
+        "app-analytics-services.com",
+        "crashlyticsreports-pa.googleapis.com",
+        "firebaselogging.googleapis.com",
+        "firebaselogging-pa.googleapis.com",
+        "firebaseinstallations.googleapis.com",
     ]
 
     /// Apple 系统服务的域名。它们数量大、内容固定，默认不记录。
@@ -232,6 +246,9 @@ struct CaptureFilter: Equatable, Codable {
     static func isCrashReporter(_ host: String) -> Bool {
         if asciiHasSuffixLower(host, ".apple.com") && asciiContainsLower(host, "metrics") {
             return true
+        }
+        for exact in crashReporterHosts {
+            if asciiEqualsLower(host, exact) { return true }
         }
         for suffix in crashReporterSuffixes {
             if asciiHasSuffixLower(host, suffix) { return true }

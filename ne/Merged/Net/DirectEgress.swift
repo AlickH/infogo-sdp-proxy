@@ -50,6 +50,8 @@ final class PhysicalPath: @unchecked Sendable {
 
     /// 在建立隧道之前调用一次。会同步等第一份 path，确保后续拨号有接口可用。
     func start() {
+        // 隧道启动阶段的一次性入口：拉起进程 FD 与分协议链路周期采样。
+        Diag.startResourceMonitor()
         lock.lock()
         if started { lock.unlock(); return }
         started = true

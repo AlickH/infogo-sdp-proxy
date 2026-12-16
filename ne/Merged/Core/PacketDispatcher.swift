@@ -1321,7 +1321,11 @@ final class PacketDispatcher: @unchecked Sendable {
         switch result {
         case .tunnel:
             return .proxy
-        case .stream:
+        case .stream(_, let policy):
+            // SDP 必须拿到域名查 resid，不能被 always-real-ip 退化成裸 IP。
+            if matched != nil, DialerRegistry.shared.type(of: policy) == "sdp" {
+                return .proxyForceFake
+            }
             // 显式命中域名规则且落入非 DIRECT 流式代理时，数据面直接按域名拨号，
             // 无需在 DNS 阶段阻塞等待上游真实 IP。
             return matched != nil ? .proxyFast : .proxy

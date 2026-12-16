@@ -748,6 +748,8 @@ final class NativeRelay: @unchecked Sendable {
         return true
     }
 
+    /// 取消全部活跃中继（代理与直连），供网络切换 / 唤醒复位使用；
+    /// 复位日志的 tcp 计数含直连中继。
     @discardableResult
     static func cancelAllRelays() -> Int {
         activeLock.lock()
@@ -804,7 +806,8 @@ final class NativeRelay: @unchecked Sendable {
         return true
     }
 
-    /// 取消全部走代理的活跃中继（网络切换 / 唤醒复位用）。
+    /// 仅取消走代理的活跃中继（兼容接口，保留给只需要断开代理连接的调用方）。
+    /// 网络切换 / 唤醒复位走 `cancelAllRelays()`，复位日志的 tcp 计数现含直连中继。
     @discardableResult
     static func cancelAllProxyRelays() -> Int {
         activeLock.lock()

@@ -7,9 +7,27 @@ enum QUICError: LocalizedError, CustomStringConvertible {
     case protocolViolation(String)
     case tls(String)
     case timeout
+    /// 已建立连接超过 `idleTimeout` 无任何收发（RFC 9000 §10.1 空闲回收）。
+    case idleTimeout
+    /// 对端以应用层正常关闭码回收连接（例如 HTTP/3 `H3_NO_ERROR = 0x100`）。
+    case peerGracefulClose(UInt64, String)
     case closed(String)
 
     var errorDescription: String? { description }
+
+    /// 调用方据此区分「正常空闲回收」与其它关闭原因，不解析本地化描述文本。
+    var isIdleTimeout: Bool {
+        if case .idleTimeout = self { return true }
+        return false
+    }
+
+    /// 本端空闲回收或对端应用层正常关闭。两者都不属于连接异常。
+    var isGracefulClose: Bool {
+        switch self {
+        case .idleTimeout, .peerGracefulClose: return true
+        default: return false
+        }
+    }
 
     var description: String {
         switch self {
@@ -17,6 +35,10 @@ enum QUICError: LocalizedError, CustomStringConvertible {
         case .protocolViolation(let message): return "QUIC 协议错误：\(message)"
         case .tls(let message): return "QUIC TLS 错误：\(message)"
         case .timeout: return "QUIC 连接超时"
+        case .idleTimeout: return "QUIC 连接已关闭：空闲超时"
+        case .peerGracefulClose(let code, let reason):
+            let codeText = code == 0x100 ? "0x100 H3_NO_ERROR" : "0x\(String(code, radix: 16))"
+            return "QUIC 连接已关闭：对端正常关闭（\(codeText)\(reason.isEmpty ? "" : "，\(reason)")）"
         case .closed(let message): return "QUIC 连接已关闭：\(message)"
         }
     }

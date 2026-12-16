@@ -31,20 +31,12 @@ fi
 
 # ── 编译探针（真实生产源码，不链接 NE/hev）────────────────────────────
 echo "==> 编译网络选项自检探针"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 # 说明：这里显式列出源码，与 run-trojan-transport-selftest.sh 的
 # TrojanDialer 依赖一致（TrojanDialer 的 ws/grpc/h2 传输层会牵出这些文件）；
 # 额外加入 DirectEgress / SOCKS5Dialer / HTTPProxyDialer 与本探针。
 swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     -D SHADOWTLS_DISABLED \
-    -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy/Reality -I ne/Proxy -I ne/Proxy/SwiftQUIC -F "$FW" \
+    -I ne/Proxy/Reality -I ne/Proxy -I ne/Proxy/SwiftQUIC  \
     ne/Merged/Core/EngineProtocol.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
@@ -59,7 +51,7 @@ swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift \
     ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift \
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
@@ -69,10 +61,10 @@ swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/HTTPProxyDialer.swift ne/Proxy/SOCKS5Dialer.swift \
     ne/Merged/Net/DirectEgress.swift \
-    "$D/RealityTLS.o" "$D/QUICTLSBridge.o" Tools/NetOptionsSelfTest.swift \
-    -framework SDPTransport -framework Network -framework NetworkExtension \
+      Tools/NetOptionsSelfTest.swift \
+     -framework Network -framework NetworkExtension \
     -framework SystemConfiguration -framework Security -framework Foundation \
-    -lc++ -o "$PROBE"
+     ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$PROBE"
 
 # ── 环境：主网卡自动探测 ──────────────────────────────────────────────
 free_port() {

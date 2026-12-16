@@ -78,12 +78,8 @@ extension ProxyDialer {
 }
 EOF
 REALITY_OBJ="$D/RealityTLS.o"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
-    -I "$SELFTEST_TRANSPORT_FW/SDPTransport.framework/Headers" \
-    -c ne/Proxy/Reality/RealityTLS.mm -o "$REALITY_OBJ"
 xcrun swiftc -O -swift-version 6 -suppress-warnings -D RESTLS_JLS_DISABLED \
     -Xfrontend -strict-concurrency=minimal \
-    -import-objc-header Tools/ShadowTLSProbe-Bridging.h \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/WebSocket.swift \
@@ -93,14 +89,12 @@ xcrun swiftc -O -swift-version 6 -suppress-warnings -D RESTLS_JLS_DISABLED \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift \
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
     ne/Proxy/Core/ShadowTLS.swift \
     "$REALITY_OBJ" \
     Tools/ShadowTLSSelfTest.swift \
-    -F "$SELFTEST_TRANSPORT_FW" -framework SDPTransport \
-    -Xlinker -rpath -Xlinker "$SELFTEST_TRANSPORT_FW" \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
-    -lc++ -o "$D/probe"
+     ne/Proxy/SwiftTLS/*.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$D/probe"
 
 free_port() {
     "$PY" - <<'PY'

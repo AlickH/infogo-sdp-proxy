@@ -216,21 +216,13 @@ echo "==> 本机 echo 127.0.0.1/::1 :${ECHO_PORT}（TCP+UDP）"
 
 # ── 探针编译（生产实现 + BoringTLS）────────────────────────────────
 echo "==> 编译探针（ne/Proxy/Core/GostRelay*.swift + BoringTLS）"
-FW="${SELFTEST_TRANSPORT_FW}"
 mkdir -p "${D}/obj"
-if [ ! -f "${D}/obj/BoringTLS.o" ] || [ ne/Proxy/Core/BoringTLS.mm -nt "${D}/obj/BoringTLS.o" ]; then
-    clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-        -I ne -I "${FW}/SDPTransport.framework/Headers" \
-        -c ne/Proxy/Core/BoringTLS.mm -o "${D}/obj/BoringTLS.o" \
-        || fail "BoringTLS.mm 编译失败"
-fi
 PROBE="${D}/probe"
 build_probe() {
     swiftc -swift-version 6 -O -suppress-warnings \
         -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
-        -I ne -I "${FW}/SDPTransport.framework/Headers" \
+        -I ne  \
         "${SELFTEST_INCLUDES[@]}" \
-        -import-objc-header Tools/GostRelaySelfTest/bridge.h \
         ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
         ne/Proxy/Core/BoringTLSStream.swift \
         ne/Proxy/Core/GostRelayDialer.swift ne/Proxy/Core/GostRelayMux.swift \
@@ -238,11 +230,8 @@ build_probe() {
         ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
         ne/Merged/Net/DirectEgress.swift ne/Merged/Core/EngineProtocol.swift \
         Tools/GostRelaySelfTest/main.swift \
-        "${D}/obj/BoringTLS.o" \
-        -F "${FW}" -framework SDPTransport \
-        -framework Network -framework Security -framework Foundation -lc++ \
-        -Xlinker -rpath -Xlinker "${FW}" \
-        -o "${PROBE}" 2>"${D}/build.log"
+        -framework Network -framework Security -framework Foundation  \
+        ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift -o "${PROBE}" 2>"${D}/build.log"
 }
 attempt=0
 while true; do

@@ -49,7 +49,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/ss-snell-tls-mods"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -105,26 +104,13 @@ wait_for_log() { # file pattern label
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 command -v timeout >/dev/null 2>&1 || fail "缺少 timeout（负向用例的超时界限）"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
 
 # ── 编译：生产代码 SS/Snell + Restls/JLS + RealityTLS plain 模式 ──────
 info "编译 SS/Snell Restls・JLS 自检探针"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          "${SELFTEST_INCLUDES[@]}"
-          -I "$FW/SDPTransport.framework/Headers")
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
-    -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
-    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
-cat > "$D/bridge.h" <<'BRIDGE'
-#import <Foundation/Foundation.h>
-#import "RealityTLS.h"
-#import "QUICTLSBridge.h"
-BRIDGE
 # 自检只链接需要的协议层：ShadowTLS 不参与（SS/Snell 的 restls/jls 是独立层）。
 cat > "$D/ProbeStub.swift" <<'STUB'
 import Foundation
@@ -158,8 +144,7 @@ extension ProxyDialer {
 STUB
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D SHADOWTLS_DISABLED \
-    -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
-    -import-objc-header "$D/bridge.h" \
+    -I ne  "${SELFTEST_INCLUDES[@]}" \
     "$D/ProbeStub.swift" \
     Tools/SSSnelTLSModsSelfTest.swift Tools/NativeSelfTestSupport.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
@@ -172,13 +157,10 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift \
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
+    ne/Proxy/EasyTier/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
     ne/Proxy/Snell/SnellCrypto.swift ne/Proxy/Snell/SnellDialer.swift \
-    "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation -framework CryptoKit \
-    -lc++ -Xlinker -rpath -Xlinker "$FW" \
-    -o "$BIN" || fail "SS/Snell Restls・JLS 自检探针编译失败"
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$BIN" || fail "SS/Snell Restls・JLS 自检探针编译失败"
 
 # ── 本机服务：TCP echo / UDP echo / 伪装 TLS 站点 ────────────────────
 info "启动本机服务（TCP echo / UDP echo / 伪装 TLS 站点）"

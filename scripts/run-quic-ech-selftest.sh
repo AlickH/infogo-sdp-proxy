@@ -31,8 +31,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/quic-ech-selftest"
-FW="$SELFTEST_TRANSPORT_FW/SDPTransport.framework"
-FWDIR="$SELFTEST_TRANSPORT_FW"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
@@ -94,10 +92,8 @@ run_probe() {
 # ── 依赖检查 ─────────────────────────────────────────────────────────
 info "依赖检查"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
-[ -f "$FW/SDPTransport" ] || fail "缺少 SDPTransport：$FW"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 
 WORK="$D/work"
@@ -257,7 +253,6 @@ echo "  mihomo 三个 listener 就绪"
 
 # ── 编译探针（生产拨号器 + SwiftQUIC + QUICTLSBridge）────────────────
 info "编译 QUIC ECH 探针"
-FW_HEADERS="$FW/Headers"
 retry_build() {
     local attempt=1
     while true; do
@@ -268,19 +263,6 @@ retry_build() {
         sleep 1
     done
 }
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o" \
-    || fail "QUICTLSBridge.mm 编译失败"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
-    -c ne/Proxy/Hysteria/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o" \
-    || fail "HysteriaQUICC.mm 编译失败"
-
-cat > "$D/bridge.h" <<'EOF'
-#import "QUICTLSBridge.h"
-#import "HysteriaQUICC.h"
-EOF
 
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
@@ -312,7 +294,6 @@ extension ProxyDialer {
 EOF
 
 retry_build xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
-    -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
@@ -330,10 +311,9 @@ retry_build xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/QUICECHSelfTest/main.swift \
-    "$D/QUICTLSBridge.o" "$D/HysteriaQUICC.o" \
-    -F "$FWDIR" -framework SDPTransport -framework Foundation \
-    -framework Network -framework Security -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" -o "$BIN" \
+      -framework Foundation \
+    -framework Network -framework Security  \
+     ne/Proxy/SwiftTLS/*.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift -o "$BIN" \
     || fail "QUIC ECH 探针编译失败"
 
 # ── TUIC：正向 ECH ──────────────────────────────────────────────────

@@ -8,10 +8,17 @@
 #include <libproc.h>
 #include <net/bpf.h>
 #include <net/if.h>
+#include <netinet/in.h>
+#include <pcap/dlt.h>
+#include <pcap/pcap.h>
+#ifndef DLT_PKTAP
+#define DLT_PKTAP 149
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/param.h>
 #include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
@@ -230,14 +237,22 @@ int flame_scan_libproc_sockets(flame_port_pid_t *out_items, int max_items, pid_t
             if (fam != AF_INET && fam != AF_INET6) continue;
 
             uint16_t lport = 0;
+            uint16_t fport = 0;
+            uint8_t proto = 0;
             if (si.psi.soi_kind == SOCKINFO_TCP) {
                 lport = ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+                fport = ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_fport);
+                proto = IPPROTO_TCP;
             } else if (si.psi.soi_kind == SOCKINFO_IN) {
                 lport = ntohs((uint16_t)si.psi.soi_proto.pri_in.insi_lport);
+                fport = ntohs((uint16_t)si.psi.soi_proto.pri_in.insi_fport);
+                proto = (si.psi.soi_protocol == IPPROTO_TCP) ? IPPROTO_TCP : IPPROTO_UDP;
             }
-            if (lport == 0) continue;
+            if (lport == 0 || proto == 0) continue;
 
             out_items[written].port = lport;
+            out_items[written].dst_port = fport;
+            out_items[written].proto = proto;
             out_items[written].pid = pid;
             written++;
         }
@@ -434,4 +449,378 @@ int flame_bpf_open_and_configure_arp(const char *ifname, uint32_t *out_buf_len) 
 
 size_t flame_bpf_hdr_align(size_t x) {
     return BPF_WORDALIGN(x);
+}
+
+// MARK: - Kernel PKTAP real-time attribution (Apple XNU DLT_PKTAP)
+
+#define FLAME_PKTAP_IFXNAMESIZE 24
+#define FLAME_PTH_TYPE_PACKET   1
+#define FLAME_PTH_FLAG_DIR_OUT  0x00000002u
+
+// ABI-frozen prefix of XNU `struct pktap_header` (bsd/net/pktap.h).
+// Offsets 0..108 have been invariant since macOS 10.9; packet payload always
+// begins at `pth_length + pth_frame_pre_length`.
+typedef struct {
+    uint32_t pth_length;
+    uint32_t pth_type_next;
+    uint32_t pth_dlt;
+    char     pth_ifname[FLAME_PKTAP_IFXNAMESIZE];
+    uint32_t pth_flags;
+    uint32_t pth_protocol_family;
+    uint32_t pth_frame_pre_length;
+    uint32_t pth_frame_post_length;
+    pid_t    pth_pid;
+    char     pth_comm[MAXCOMLEN + 1];
+    uint32_t pth_svc;
+    uint16_t pth_iftype;
+    uint16_t pth_ifunit;
+    pid_t    pth_epid;
+    char     pth_ecomm[MAXCOMLEN + 1];
+} flame_pktap_hdr_prefix_t;
+
+_Static_assert(offsetof(flame_pktap_hdr_prefix_t, pth_type_next) == 4, "pth_type_next offset");
+_Static_assert(offsetof(flame_pktap_hdr_prefix_t, pth_flags) == 36, "pth_flags offset");
+_Static_assert(offsetof(flame_pktap_hdr_prefix_t, pth_protocol_family) == 40, "pth_protocol_family offset");
+_Static_assert(offsetof(flame_pktap_hdr_prefix_t, pth_frame_pre_length) == 44, "pth_frame_pre_length offset");
+_Static_assert(offsetof(flame_pktap_hdr_prefix_t, pth_pid) == 52, "pth_pid offset");
+_Static_assert(offsetof(flame_pktap_hdr_prefix_t, pth_epid) == 84, "pth_epid offset");
+
+// Kernel-level BPF program on DLT_PKTAP:
+// Passes ONLY outbound (PTH_FLAG_DIR_OUT) IPv4/IPv6 packets with valid pid (>0)
+// that are either pure TCP SYN (SYN=1, ACK=0) or UDP. Drops 99.9%+ of data packets in kernel.
+// Computes exact 16-bit little-endian `pth_length` (macOS XNU uses 280 = 0x0118 bytes) and
+// handles both populated `pth_frame_pre_length` and `pth_frame_pre_length == 0` fallback for
+// DLT_NULL/DLT_LOOP (+4) and DLT_EN10MB (+14).
+static struct bpf_insn flame_pktap_bpf_insns[] = {
+    /* [ 0] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 4),
+    /* [ 1] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FLAME_PTH_TYPE_PACKET, 0, 53),
+    /* [ 2] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 36),
+    /* [ 3] */ BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, FLAME_PTH_FLAG_DIR_OUT, 0, 51),
+    /* [ 4] */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 52),
+    /* [ 5] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 49, 0),
+    /* [ 6] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xFFFFFFFFu, 48, 0),
+    // Exact LE16 pth_length = (data[1] << 8) + data[0] (supports 108, 280, etc.)
+    /* [ 7] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 1),
+    /* [ 8] */ BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 8),
+    /* [ 9] */ BPF_STMT(BPF_MISC | BPF_TAX, 0),
+    /* [10] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0),
+    /* [11] */ BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),
+    /* [12] */ BPF_STMT(BPF_ST, 0),
+    // ip_offset = pth_length + pth_frame_pre_length
+    /* [13] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 44),
+    /* [14] */ BPF_STMT(BPF_LDX | BPF_MEM, 0),
+    /* [15] */ BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),
+    /* [16] */ BPF_STMT(BPF_MISC | BPF_TAX, 0),
+    /* [17] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),
+    /* [18] */ BPF_STMT(BPF_ALU | BPF_RSH | BPF_K, 4),
+    /* [19] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 4, 17, 0),
+    /* [20] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 27, 0),
+    // Fallback when pth_frame_pre_length == 0 with DLT_NULL/DLT_LOOP (+4) or DLT_EN10MB (+14)
+    /* [21] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 44),
+    /* [22] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 32),
+    /* [23] */ BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 8),
+    /* [24] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DLT_NULL, 2, 0),
+    /* [25] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DLT_LOOP, 1, 0),
+    /* [26] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DLT_EN10MB, 2, 28),
+    /* [27] */ BPF_STMT(BPF_LD | BPF_IMM, 4),
+    /* [28] */ BPF_JUMP(BPF_JMP | BPF_JA, 1, 0, 0),
+    /* [29] */ BPF_STMT(BPF_LD | BPF_IMM, 14),
+    /* [30] */ BPF_STMT(BPF_LDX | BPF_MEM, 0),
+    /* [31] */ BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),
+    /* [32] */ BPF_STMT(BPF_MISC | BPF_TAX, 0),
+    /* [33] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),
+    /* [34] */ BPF_STMT(BPF_ALU | BPF_RSH | BPF_K, 4),
+    /* [35] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 4, 1, 0),
+    /* [36] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 11, 18),
+    // IPv4 branch
+    /* [37] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 9),
+    /* [38] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 15, 0),
+    /* [39] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_TCP, 0, 15),
+    /* [40] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),
+    /* [41] */ BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0F),
+    /* [42] */ BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 2),
+    /* [43] */ BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),
+    /* [44] */ BPF_STMT(BPF_MISC | BPF_TAX, 0),
+    /* [45] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 13),
+    /* [46] */ BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x12),
+    /* [47] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x02, 6, 7),
+    // IPv6 branch
+    /* [48] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 6),
+    /* [49] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 4, 0),
+    /* [50] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_TCP, 0, 4),
+    /* [51] */ BPF_STMT(BPF_LD | BPF_B | BPF_IND, 53),
+    /* [52] */ BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x12),
+    /* [53] */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x02, 0, 1),
+    /* [54] */ BPF_STMT(BPF_RET | BPF_K, 640),
+    /* [55] */ BPF_STMT(BPF_RET | BPF_K, 0),
+};
+
+bool flame_pktap_bpf_matches(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return false;
+    struct bpf_program prog = {
+        .bf_len = (u_int)(sizeof(flame_pktap_bpf_insns) / sizeof(flame_pktap_bpf_insns[0])),
+        .bf_insns = flame_pktap_bpf_insns,
+    };
+    struct pcap_pkthdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.caplen = (bpf_u_int32)len;
+    hdr.len = (bpf_u_int32)len;
+    return pcap_offline_filter(&prog, &hdr, data) != 0;
+}
+
+static bool flame_looks_like_ip(const uint8_t *p, size_t avail) {
+    if (avail < 20) return false;
+    uint8_t ver = p[0] >> 4;
+    if (ver == 4) {
+        return (p[0] & 0x0F) >= 5;
+    }
+    return ver == 6 && avail >= 40;
+}
+
+bool flame_pktap_parse_packet(const uint8_t *data, size_t len, flame_pktap_event_t *out) {
+    if (!data || !out || len < offsetof(flame_pktap_hdr_prefix_t, pth_svc)) {
+        return false;
+    }
+    flame_pktap_hdr_prefix_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    size_t copy_len = len < sizeof(hdr) ? len : sizeof(hdr);
+    memcpy(&hdr, data, copy_len);
+
+    if (hdr.pth_type_next != FLAME_PTH_TYPE_PACKET) return false;
+    if ((hdr.pth_flags & FLAME_PTH_FLAG_DIR_OUT) == 0) return false;
+    if (hdr.pth_pid <= 0) return false;
+    if (hdr.pth_length < offsetof(flame_pktap_hdr_prefix_t, pth_svc)) return false;
+
+    size_t ip_offset = (size_t)hdr.pth_length + (size_t)hdr.pth_frame_pre_length;
+    if (ip_offset >= len || !flame_looks_like_ip(data + ip_offset, len - ip_offset)) {
+        // Fallback when pth_frame_pre_length == 0 on DLT_NULL/DLT_LOOP/DLT_EN10MB
+        size_t link_hdr = 0;
+        if (hdr.pth_dlt == DLT_NULL || hdr.pth_dlt == DLT_LOOP) {
+            link_hdr = 4;
+        } else if (hdr.pth_dlt == DLT_EN10MB) {
+            link_hdr = 14;
+            if ((size_t)hdr.pth_length + 18 <= len &&
+                data[hdr.pth_length + 12] == 0x81 && data[hdr.pth_length + 13] == 0x00) {
+                link_hdr = 18;
+            }
+        }
+        size_t alt_offset = (size_t)hdr.pth_length + link_hdr;
+        if (alt_offset == ip_offset || alt_offset >= len || !flame_looks_like_ip(data + alt_offset, len - alt_offset)) {
+            return false;
+        }
+        ip_offset = alt_offset;
+    }
+
+    const uint8_t *ip = data + ip_offset;
+    size_t ip_avail = len - ip_offset;
+    uint8_t ver = ip[0] >> 4;
+
+    uint8_t proto = 0;
+    size_t l4_offset = 0;
+    if (ver == 4) {
+        size_t ihl = (size_t)(ip[0] & 0x0F) * 4;
+        if (ihl < 20 || ihl > ip_avail) return false;
+        // Skip non-first IPv4 fragments (offset != 0)
+        uint16_t frag = ((uint16_t)ip[6] << 8) | ip[7];
+        if ((frag & 0x1FFF) != 0) return false;
+        proto = ip[9];
+        l4_offset = ihl;
+    } else if (ver == 6) {
+        if (ip_avail < 40) return false;
+        proto = ip[6];
+        l4_offset = 40;
+    } else {
+        return false;
+    }
+
+    if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return false;
+    if (ip_avail < l4_offset + 4) return false;
+
+    const uint8_t *l4 = ip + l4_offset;
+    size_t l4_avail = ip_avail - l4_offset;
+    uint16_t src_port = ((uint16_t)l4[0] << 8) | l4[1];
+    uint16_t dst_port = ((uint16_t)l4[2] << 8) | l4[3];
+    if (src_port == 0) return false;
+
+    uint8_t is_syn = 0;
+    if (proto == IPPROTO_TCP) {
+        if (l4_avail < 14) return false;
+        uint8_t tcp_flags = l4[13];
+        if ((tcp_flags & 0x12) == 0x02) {
+            is_syn = 1;
+        }
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->src_port = src_port;
+    out->dst_port = dst_port;
+    out->proto = proto;
+    out->is_syn = is_syn;
+    out->pid = hdr.pth_pid;
+    if (hdr.pth_length >= offsetof(flame_pktap_hdr_prefix_t, pth_epid) + sizeof(pid_t) && hdr.pth_epid > 0) {
+        out->epid = hdr.pth_epid;
+    } else {
+        out->epid = 0;
+    }
+    memcpy(out->comm, hdr.pth_comm, MAXCOMLEN);
+    out->comm[MAXCOMLEN] = '\0';
+    if (hdr.pth_length >= offsetof(flame_pktap_hdr_prefix_t, pth_ecomm) + MAXCOMLEN + 1) {
+        memcpy(out->ecomm, hdr.pth_ecomm, MAXCOMLEN);
+        out->ecomm[MAXCOMLEN] = '\0';
+    }
+    memcpy(out->ifname, hdr.pth_ifname, FLAME_PKTAP_IFXNAMESIZE - 1);
+    out->ifname[FLAME_PKTAP_IFXNAMESIZE - 1] = '\0';
+    return true;
+}
+
+typedef struct {
+    pcap_t *pcap;
+    int fd;
+} flame_pktap_handle_t;
+
+typedef struct {
+    flame_pktap_event_t *out;
+    int max_events;
+    int count;
+} flame_pktap_dispatch_ctx_t;
+
+static void flame_pktap_cb(u_char *user, const struct pcap_pkthdr *h, const u_char *bytes) {
+    flame_pktap_dispatch_ctx_t *ctx = (flame_pktap_dispatch_ctx_t *)user;
+    if (!ctx || !h || !bytes || ctx->count >= ctx->max_events) return;
+    flame_pktap_event_t ev;
+    if (flame_pktap_parse_packet(bytes, (size_t)h->caplen, &ev)) {
+        ctx->out[ctx->count++] = ev;
+    }
+}
+
+void *flame_pktap_open(char *active_if_buf, size_t active_if_len, char *errbuf, size_t errbuf_len) {
+    if (active_if_buf && active_if_len > 0) active_if_buf[0] = '\0';
+    if (errbuf && errbuf_len > 0) errbuf[0] = '\0';
+
+    // Use `pktap,all` so all dynamic utun* interfaces (even recreated after VPN reconnect),
+    // lo0 (LocalProxyServer), and physical NICs are covered; kernel BPF drops 99.9%+ non-SYN/non-UDP frames.
+    // Apple libpcap requires `pcap_set_want_pktap(cand, 1)` before `pcap_activate` to deliver DLT_PKTAP
+    // instead of defaulting to DLT_RAW (12).
+    typedef int (*want_pktap_fn_t)(pcap_t *, int);
+    static want_pktap_fn_t set_want_pktap_fn = NULL;
+    static dispatch_once_t want_pktap_once;
+    dispatch_once(&want_pktap_once, ^{
+        set_want_pktap_fn = (want_pktap_fn_t)dlsym(RTLD_DEFAULT, "pcap_set_want_pktap");
+    });
+
+    const char *candidates[] = { "iptap", "pktap,all", "pktap" };
+    char pcap_err[PCAP_ERRBUF_SIZE];
+    pcap_t *p = NULL;
+    const char *chosen = NULL;
+
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        memset(pcap_err, 0, sizeof(pcap_err));
+        pcap_t *cand = pcap_create(candidates[i], pcap_err);
+        if (!cand) continue;
+        (void)pcap_set_snaplen(cand, 640);
+        (void)pcap_set_promisc(cand, 0);
+        (void)pcap_set_buffer_size(cand, 2 * 1024 * 1024);
+        (void)pcap_set_immediate_mode(cand, 1);
+        (void)pcap_set_timeout(cand, 1000);
+        if (set_want_pktap_fn) {
+            (void)set_want_pktap_fn(cand, 1);
+        }
+        if (pcap_activate(cand) >= 0) {
+            int dlt = pcap_datalink(cand);
+            if (dlt != DLT_PKTAP) {
+                (void)pcap_set_datalink(cand, DLT_PKTAP);
+                dlt = pcap_datalink(cand);
+            }
+            if (dlt == DLT_PKTAP) {
+                p = cand;
+                chosen = candidates[i];
+                break;
+            }
+            snprintf(pcap_err, sizeof(pcap_err), "unexpected datalink=%d (expected DLT_PKTAP=%d, want_pktap=%s)",
+                     dlt, DLT_PKTAP, set_want_pktap_fn ? "yes" : "no");
+        } else {
+            strlcpy(pcap_err, pcap_geterr(cand), sizeof(pcap_err));
+        }
+        pcap_close(cand);
+    }
+
+    if (!p) {
+        if (errbuf && errbuf_len > 0) strlcpy(errbuf, pcap_err, errbuf_len);
+        return NULL;
+    }
+
+    if (pcap_setnonblock(p, 1, pcap_err) != 0) {
+        if (errbuf && errbuf_len > 0) strlcpy(errbuf, pcap_err, errbuf_len);
+        pcap_close(p);
+        return NULL;
+    }
+
+    int fd = pcap_get_selectable_fd(p);
+    if (fd < 0) {
+        if (errbuf && errbuf_len > 0) strlcpy(errbuf, "pcap_get_selectable_fd failed", errbuf_len);
+        pcap_close(p);
+        return NULL;
+    }
+
+    // Install kernel BPF filter directly on the underlying BPF fd (libpcap rejects pcap_compile on DLT_PKTAP).
+    struct bpf_program prog = {
+        .bf_len = (u_int)(sizeof(flame_pktap_bpf_insns) / sizeof(flame_pktap_bpf_insns[0])),
+        .bf_insns = flame_pktap_bpf_insns,
+    };
+    if (ioctl(fd, BIOCSETF, &prog) < 0) {
+        // Non-fatal fallback: user-space parser still filters, but log the reason in errbuf.
+        if (errbuf && errbuf_len > 0) {
+            snprintf(errbuf, errbuf_len, "BIOCSETF warning errno=%d", errno);
+        }
+    }
+
+    flame_pktap_handle_t *h = (flame_pktap_handle_t *)calloc(1, sizeof(flame_pktap_handle_t));
+    if (!h) {
+        pcap_close(p);
+        return NULL;
+    }
+    h->pcap = p;
+    h->fd = fd;
+    if (active_if_buf && active_if_len > 0 && chosen) {
+        strlcpy(active_if_buf, chosen, active_if_len);
+    }
+    return h;
+}
+
+int flame_pktap_fd(void *handle) {
+    flame_pktap_handle_t *h = (flame_pktap_handle_t *)handle;
+    return h ? h->fd : -1;
+}
+
+int flame_pktap_read_events(void *handle, flame_pktap_event_t *out_events, int max_events, int *out_raw_packets) {
+    if (out_raw_packets) *out_raw_packets = 0;
+    flame_pktap_handle_t *h = (flame_pktap_handle_t *)handle;
+    if (!h || !h->pcap || !out_events || max_events <= 0) return -1;
+    flame_pktap_dispatch_ctx_t ctx = {
+        .out = out_events,
+        .max_events = max_events,
+        .count = 0,
+    };
+    int rc = pcap_dispatch(h->pcap, max_events, flame_pktap_cb, (u_char *)&ctx);
+    if (rc < 0) return -1;
+    if (out_raw_packets) *out_raw_packets = rc;
+    return ctx.count;
+}
+
+bool flame_pktap_stats(void *handle, uint32_t *out_recv, uint32_t *out_drop) {
+    flame_pktap_handle_t *h = (flame_pktap_handle_t *)handle;
+    if (!h || !h->pcap) return false;
+    struct pcap_stat st;
+    memset(&st, 0, sizeof(st));
+    if (pcap_stats(h->pcap, &st) != 0) return false;
+    if (out_recv) *out_recv = st.ps_recv;
+    if (out_drop) *out_drop = st.ps_drop;
+    return true;
+}
+
+void flame_pktap_close(void *handle) {
+    flame_pktap_handle_t *h = (flame_pktap_handle_t *)handle;
+    if (!h) return;
+    if (h->pcap) pcap_close(h->pcap);
+    free(h);
 }

@@ -32,7 +32,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/tlsmirror"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -88,33 +87,16 @@ wait_for_log() { # file pattern label
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
 "$PY" -c "import ssl" >/dev/null 2>&1 || fail "python3 没有 ssl 模块"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 command -v timeout >/dev/null 2>&1 || fail "缺少 timeout"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
 
 # ── 编译：生产代码 VMess + TLSMirror + BoringTLS 载体 + RealityTLS ────
 info "编译 TLSMirror 自检探针（VMessDialer + TLSMirror.swift + BoringTLS.mm）"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          "${SELFTEST_INCLUDES[@]}"
-          -I "$FW/SDPTransport.framework/Headers")
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Core/BoringTLS.mm \
-    -o "$D/obj/BoringTLS.o" || fail "BoringTLS.mm 编译失败"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
-    -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败（VMess 的 Restls/ShadowTLS 依赖）"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
-    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败（JLS.swift 的 AES-GCM 依赖）"
-cat > "$D/bridge.h" <<'BRIDGE'
-#import <Foundation/Foundation.h>
-#import "Proxy/Core/BoringTLS.h"
-#import "Proxy/Reality/RealityTLS.h"
-#import "QUICTLSBridge.h"
-BRIDGE
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
-    -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
-    -import-objc-header "$D/bridge.h" \
+    -I ne  "${SELFTEST_INCLUDES[@]}" \
     Tools/TLSMirrorSelfTest/main.swift \
     Shared/Profile.swift \
     Shared/ProfileYAML.swift \
@@ -140,12 +122,9 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
-    "$D/obj/RealityTLS.o" "$D/obj/BoringTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation \
-    -framework CryptoKit -lc++ \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -o "$BIN" || fail "TLSMirror 自检探针编译失败"
+    -framework CryptoKit  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$BIN" || fail "TLSMirror 自检探针编译失败"
 
 # ── 本机服务：TCP echo / 载体目标 TLS 站点 ──────────────────────────
 info "启动本机服务（TCP echo / 载体 TLS 1.3 目标 / 仅 TLS 1.2 目标）"

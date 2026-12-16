@@ -157,7 +157,7 @@ private func snellSwapPadding(_ padding: inout Data, _ payloadCipher: inout Data
 
 // MARK: - simple-obfs（v1–v3 的 http / tls）
 
-/// Snell 底层字节流：NWConnection 或 ShadowTLSStream 都适配成这个接口。
+/// Snell 底层字节流：ManagedNWConnection 或 ShadowTLSStream 都适配成这个接口。
 /// Snell 的 AEAD/帧逻辑只依赖 send/receive/finishSend/cancel，不关心
 /// 底层是 TCP 还是 ShadowTLS。
 protocol SnellTransport: AnyObject {
@@ -168,7 +168,7 @@ protocol SnellTransport: AnyObject {
     func cancel()
 }
 
-extension NWConnection: SnellTransport {
+extension ManagedNWConnection: SnellTransport {
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
         send(content: data, completion: .contentProcessed { completion($0) })
     }
@@ -182,6 +182,9 @@ extension NWConnection: SnellTransport {
     func finishSend() {
         send(content: nil, contentContext: .finalMessage, isComplete: true,
              completion: .contentProcessed { _ in })
+    }
+    func cancel() {
+        close()
     }
 }
 
@@ -535,7 +538,12 @@ final class SnellConnection: @unchecked Sendable {
                         timeout: TimeInterval) throws -> SnellConnection {
         let conn = try openTCP(config: config, timeout: timeout)
         let connection = SnellConnection(config: config, conn: conn)
-        try connection.sendRequest(host: host, port: port)
+        do {
+            try connection.sendRequest(host: host, port: port)
+        } catch {
+            connection.cancel()
+            throw error
+        }
         connection.startReadLoop()
         return connection
     }
@@ -672,7 +680,10 @@ final class SnellConnection: @unchecked Sendable {
         startReadLoop()
     }
 
-    private static func openTCP(config: SnellConfig, timeout: TimeInterval) throws -> NWConnection {
+    /// Snell 所有 TCP 拨号共用一条专用启动队列，禁止每次连接新建 DispatchQueue。
+    private static let startQueue = DispatchQueue(label: "com.alick.flame.snell.start")
+
+    private static func openTCP(config: SnellConfig, timeout: TimeInterval) throws -> ManagedNWConnection {
         guard let nwPort = NWEndpoint.Port(rawValue: config.port) else {
             throw SnellError.config("端口无效")
         }
@@ -681,17 +692,17 @@ final class SnellConnection: @unchecked Sendable {
             tcp.noDelay = true
         }
         ProxyTransport.applyDefaultPhysicalInterface(to: params, host: config.server)
-        let conn = NWConnection(host: NWEndpoint.Host(config.server),
-                                port: nwPort, using: params)
+        let conn = ManagedNWConnection(host: NWEndpoint.Host(config.server),
+                                       port: nwPort, using: params)
         try waitReady(conn: conn, timeout: timeout)
         return conn
     }
 
-    private static func waitReady(conn: NWConnection, timeout: TimeInterval) throws {
+    private static func waitReady(conn: ManagedNWConnection, timeout: TimeInterval) throws {
         let semaphore = DispatchSemaphore(value: 0)
         let settled = SnellBox(false)
         let startError = SnellBox<Error?>(nil)
-        conn.stateUpdateHandler = { state in
+        conn.stateUpdateHandler = { [weak conn] state in
             var first = false
             switch state {
             case .ready:
@@ -709,13 +720,15 @@ final class SnellConnection: @unchecked Sendable {
                 break
             }
             if first { semaphore.signal() }
+            _ = conn
         }
-        conn.start(queue: DispatchQueue(label: "com.alick.flame.snell.start"))
+        conn.start(queue: startQueue)
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
-            conn.cancel()
+            conn.close()
             throw SnellError.transport("TCP 连接超时")
         }
         if let error = startError.value {
+            conn.close()
             throw SnellError.transport(error.localizedDescription)
         }
     }

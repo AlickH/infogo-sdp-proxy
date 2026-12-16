@@ -19,7 +19,8 @@ final class MASQUEH2Transport: MASQUETransport, @unchecked Sendable {
                                   certificateDER: certificateDER,
                                   pinnedServerKeyDER: pinnedKeyDER,
                                   skipVerify: skipVerify,
-                                  proxyAuthorization: proxyAuthorization)
+                                  proxyAuthorization: proxyAuthorization,
+                                  initialReceiveWindow: HTTP2Client.tunnelReceiveWindow)
         self.queue = DispatchQueue(label: "masque.h2.transport")
         client.onFailure = { [weak self] error in
             guard let self else { return }
@@ -223,5 +224,9 @@ final class MASQUEH2RequestTransport: MASQUETransportRequest, @unchecked Sendabl
 
     func cancel() {
         request.cancel()
+    }
+
+    func acknowledgeConsumed(_ count: Int) {
+        request.acknowledgeConsumed(count)
     }
 }

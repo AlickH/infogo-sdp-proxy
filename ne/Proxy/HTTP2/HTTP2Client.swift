@@ -14,6 +14,8 @@ import Network
 /// ECH/fingerprint 的节点行为与实现本抽象之前逐字节一致。
 protocol H2TLSBridge: AnyObject, Sendable {
     var handshakeMilliseconds: Double { get }
+    /// 握手协商出的 ALPN；未协商或握手未完成时为 nil。
+    var negotiatedALPN: String? { get }
     var handshakeHandler: ((Error?) -> Void)? { get set }
     var dataHandler: ((Data) -> Void)? { get set }
     var failureHandler: ((Error) -> Void)? { get set }
@@ -25,38 +27,263 @@ protocol H2TLSBridge: AnyObject, Sendable {
     func close()
 }
 
-/// 默认路径：`HTTP2TLSStream` 的零逻辑适配（行为与旧实现完全一致）。
+/// 默认路径：基于 `NWConnection` + `BoringTLSStream` 的纯 Swift HTTP/2 TLS 桥。
+/// 替代原 `HTTP2TLS.mm`（666 行 ObjC++），复用 `BoringTLSClient` 完成 SNI / ALPN /
+/// 证书校验 / DER mTLS / SPKI 公钥 pin。
 final class H2DefaultTLSBridge: H2TLSBridge, @unchecked Sendable {
-    private let stream: HTTP2TLSStream
+    private let host: String
+    private let port: UInt16
+    private let sni: String?
+    private let privateKeyDER: Data?
+    private let certificateDER: Data?
+    private let pinnedServerKeyDER: Data?
+    private let skipVerify: Bool
+    private let allowMissingALPN: Bool
+    private let rootCADER: Data?
+    private let queue: DispatchQueue
 
-    init(stream: HTTP2TLSStream) {
-        self.stream = stream
+    private var started = false
+    private var closed = false
+    private var tcpReady = false
+    private var handshakeDone = false
+    private var startedAt = 0.0
+    private(set) var handshakeMilliseconds: Double = 0
+    private(set) var negotiatedALPN: String?
+    private var timeoutItem: DispatchWorkItem?
+    #if BORING_TLS
+    private var tcpConn: ManagedNWConnection?
+    private var tlsStream: BoringTLSStream?
+    #endif
+
+    var handshakeHandler: ((Error?) -> Void)?
+    var dataHandler: ((Data) -> Void)?
+    var failureHandler: ((Error) -> Void)?
+
+    init(host: String, port: UInt16, sni: String?,
+         privateKeyDER: Data?, certificateDER: Data?,
+         pinnedServerKeyDER: Data?, skipVerify: Bool,
+         allowMissingALPN: Bool, queue: DispatchQueue,
+         rootCADER: Data? = nil) {
+        self.host = host
+        self.port = port
+        self.sni = sni
+        self.privateKeyDER = privateKeyDER
+        self.certificateDER = certificateDER
+        self.pinnedServerKeyDER = pinnedServerKeyDER
+        self.skipVerify = skipVerify
+        self.allowMissingALPN = allowMissingALPN
+        self.queue = queue
+        self.rootCADER = rootCADER
     }
 
-    var handshakeMilliseconds: Double { stream.handshakeMilliseconds }
-
-    var handshakeHandler: ((Error?) -> Void)? {
-        get { stream.handshakeHandler }
-        set { stream.handshakeHandler = newValue }
+    /// 证书主机名校验名：显式 SNI 优先，否则用连接目标。两者都为空时由
+    /// start() 在无 pin、非 skipVerify 下 fail-closed；空 serverName 在
+    /// SwiftTLS 里会跳过 SecPolicy 主机名/IP SAN 校验。
+    private func effectiveServerName() -> String {
+        let name = sni?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !name.isEmpty { return name }
+        return host.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    var dataHandler: ((Data) -> Void)? {
-        get { stream.dataHandler }
-        set { stream.dataHandler = newValue }
+    func start() {
+        #if BORING_TLS
+        queue.async {
+            guard !self.started, !self.closed else { return }
+            self.started = true
+            self.startedAt = ProcessInfo.processInfo.systemUptime
+
+            let hasPin = !(self.pinnedServerKeyDER?.isEmpty ?? true)
+            if !self.skipVerify, !hasPin, self.effectiveServerName().isEmpty {
+                self.fail(HTTP2Error.protocolViolation(
+                    "TLS 证书校验缺少有效 SNI/host"))
+                return
+            }
+            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
+                self.fail(HTTP2Error.protocolViolation("无效端口 \(self.port)"))
+                return
+            }
+
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.fail(HTTP2Error.protocolViolation("TLS 握手超时"))
+            }
+            self.timeoutItem = timeout
+            self.queue.asyncAfter(deadline: .now() + 15, execute: timeout)
+
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcp)
+            let conn = ManagedNWConnection(host: NWEndpoint.Host(self.host), port: nwPort, using: params)
+            self.tcpConn = conn
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                guard let self, let conn else { return }
+                switch state {
+                case .ready:
+                    guard !self.tcpReady, !self.closed else { return }
+                    self.tcpReady = true
+                    conn.stateUpdateHandler = nil
+                    self.startTLS(over: conn)
+                case .failed(let err):
+                    guard !self.tcpReady else { return }
+                    self.tcpReady = true
+                    conn.close()
+                    self.fail(err)
+                case .cancelled:
+                    guard !self.tcpReady else { return }
+                    self.tcpReady = true
+                    conn.close()
+                    self.fail(HTTP2Error.protocolViolation("TLS 连接已关闭"))
+                default:
+                    break
+                }
+            }
+            conn.start(queue: self.queue)
+        }
+        #else
+        queue.async {
+            self.handshakeHandler?(HTTP2Error.protocolViolation("BORING_TLS 未启用"))
+        }
+        #endif
     }
 
-    var failureHandler: ((Error) -> Void)? {
-        get { stream.failureHandler }
-        set { stream.failureHandler = newValue }
+    #if BORING_TLS
+    private func startTLS(over conn: ManagedNWConnection) {
+        let base = NWConnectionStream(conn)
+        let opts = BoringTLSOptions()
+        opts.serverName = effectiveServerName()
+        opts.skipVerify = skipVerify
+        opts.alpn = ["h2"]
+        opts.clientPrivateKeyDER = privateKeyDER
+        opts.clientCertificateDER = certificateDER
+        opts.pinnedServerPublicKeyDER = pinnedServerKeyDER
+        opts.rootCADER = rootCADER
+
+        BoringTLSStream.connect(base: base, options: opts, queue: queue) { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed else {
+                    if case .success(let s) = result { s.cancel() }
+                    return
+                }
+                switch result {
+                case .failure(let err):
+                    self.fail(err)
+                case .success(let stream):
+                    let negotiated = stream.negotiatedALPN ?? ""
+                    self.negotiatedALPN = negotiated.isEmpty ? nil : negotiated
+                    if negotiated != "h2" {
+                        if negotiated.isEmpty {
+                            if !self.allowMissingALPN {
+                                stream.cancel()
+                                self.fail(HTTP2Error.protocolViolation("服务端没有协商 h2 ALPN"))
+                                return
+                            }
+                        } else {
+                            stream.cancel()
+                            self.fail(HTTP2Error.protocolViolation(
+                                "服务端协商了非 h2 ALPN：\(negotiated)"))
+                            return
+                        }
+                    }
+                    self.timeoutItem?.cancel()
+                    self.timeoutItem = nil
+                    self.handshakeMilliseconds = (ProcessInfo.processInfo.systemUptime
+                                                  - self.startedAt) * 1000
+                    self.tlsStream = stream
+                    stream.onFailure = { [weak self] err in
+                        self?.queue.async { self?.fail(err) }
+                    }
+                    self.handshakeDone = true
+                    let hh = self.handshakeHandler
+                    self.handshakeHandler = nil
+                    hh?(nil)
+                    self.readMore()
+                }
+            }
+        }
     }
 
-    func start() { stream.start() }
+    private func readMore() {
+        guard !closed, let stream = tlsStream else { return }
+        stream.receive(maximumLength: 256 * 1024) { [weak self] data, isDone, error in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed else { return }
+                if let error {
+                    self.fail(error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.dataHandler?(data)
+                }
+                if isDone {
+                    self.fail(HTTP2Error.protocolViolation("TLS 连接已关闭"))
+                    return
+                }
+                self.readMore()
+            }
+        }
+    }
+    #endif
+
+    private func fail(_ error: Error) {
+        guard !closed else { return }
+        closed = true
+        timeoutItem?.cancel()
+        timeoutItem = nil
+        #if BORING_TLS
+        tlsStream?.cancel()
+        tlsStream = nil
+        tcpConn?.close()
+        tcpConn = nil
+        #endif
+        if handshakeDone {
+            let fh = failureHandler
+            failureHandler = nil
+            fh?(error)
+        } else {
+            let hh = handshakeHandler
+            handshakeHandler = nil
+            hh?(error)
+        }
+    }
 
     func write(_ data: Data, completion: @escaping (Error?) -> Void) {
-        stream.write(data, completion: completion)
+        queue.async { [weak self] in
+            guard let self else {
+                completion(HTTP2Error.protocolViolation("TLS 连接已关闭"))
+                return
+            }
+            #if BORING_TLS
+            guard !self.closed, let stream = self.tlsStream else {
+                completion(HTTP2Error.protocolViolation("TLS 连接已关闭"))
+                return
+            }
+            stream.send(data) { [queue = self.queue] error in
+                queue.async { completion(error) }
+            }
+            #else
+            completion(HTTP2Error.protocolViolation("TLS 连接已关闭"))
+            #endif
+        }
     }
 
-    func close() { stream.close() }
+    func close() {
+        queue.async { [self] in
+            guard !closed else { return }
+            closed = true
+            timeoutItem?.cancel()
+            timeoutItem = nil
+            handshakeHandler = nil
+            dataHandler = nil
+            failureHandler = nil
+            #if BORING_TLS
+            tlsStream?.cancel()
+            tlsStream = nil
+            tcpConn?.close()
+            tcpConn = nil
+            #endif
+        }
+    }
 }
 
 /// 最小 HTTP/2 客户端（RFC 9113），只覆盖 MASQUE `network: h2` 需要的部分：
@@ -91,6 +318,14 @@ enum HTTP2Flag {
     static let priority: UInt8 = 0x20
 }
 
+/// RFC 9113 §7 中本客户端会主动发送的 RST_STREAM / GOAWAY 错误码。
+enum HTTP2ErrorCode {
+    static let noError: UInt32 = 0x0
+    static let protocolError: UInt32 = 0x1
+    static let flowControlError: UInt32 = 0x3
+    static let cancel: UInt32 = 0x8
+}
+
 enum HTTP2SettingID: UInt16 {
     case headerTableSize = 0x1
     case enablePush = 0x2
@@ -117,8 +352,11 @@ final class HTTP2Request: @unchecked Sendable {
         case failure(Error)
     }
 
+    private static let maxPreInstallBufferedBytes = 1024 * 1024
+
     private var installed = false
     private var events: [Event] = []
+    private var bufferedEventBytes = 0
     private var onHeaders: (([(String, String)]) -> Void)?
     private var onBody: ((Data) -> Void)?
     private var onFailure: ((Error) -> Void)?
@@ -126,21 +364,28 @@ final class HTTP2Request: @unchecked Sendable {
 
     /// 手动接收窗口：true 时本流 DATA 不自动回补，须由消费方按交付字节回补。
     let manualReceiveWindow: Bool
+    private var receiveWindow: Int
+    private var unackedReceiveBytes = 0
     private var sendFinished = false
     private var endStreamQueued = false
     private var closed = false
+    private var terminalError: Error?
     private var pending: [(data: Data, offset: Int,
                           completion: ((Error?) -> Void)?)] = []
     private var pendingHead = 0
+    private var inFlightWrites: [Int: (Error?) -> Void] = [:]
+    private var nextWriteToken = 0
     private(set) var streamSendWindow: Int
     private var maxFrameSize = 16384
 
     init(client: HTTP2Client, streamID: Int, queue: DispatchQueue,
-         initialWindow: Int, manualReceiveWindow: Bool = false) {
+         initialWindow: Int, initialReceiveWindow: Int,
+         manualReceiveWindow: Bool = false) {
         self.client = client
         self.streamID = streamID
         self.queue = queue
         self.streamSendWindow = initialWindow
+        self.receiveWindow = initialReceiveWindow
         self.manualReceiveWindow = manualReceiveWindow
     }
 
@@ -158,7 +403,7 @@ final class HTTP2Request: @unchecked Sendable {
                  onFailure: @escaping (Error) -> Void,
                  onFinish: @escaping () -> Void) {
         queue.async {
-            guard !self.installed else { return }
+            guard !self.installed, !self.closed else { return }
             self.onHeaders = onHeaders
             self.onBody = onBody
             self.onFailure = onFailure
@@ -166,41 +411,109 @@ final class HTTP2Request: @unchecked Sendable {
             self.installed = true
             let pendingEvents = self.events
             self.events.removeAll()
+            self.bufferedEventBytes = 0
             for event in pendingEvents { self.dispatch(event) }
         }
     }
 
     private func emit(_ event: Event) {
-        if installed {
-            dispatch(event)
-        } else {
-            events.append(event)
+        guard terminalError == nil, !closed else { return }
+        if !installed {
+            switch event {
+            case .headers(let fields):
+                bufferedEventBytes += fields.reduce(0) {
+                    $0 + $1.0.utf8.count + $1.1.utf8.count
+                }
+            case .body(let data):
+                bufferedEventBytes += data.count
+            case .finish, .failure:
+                break
+            }
+            if bufferedEventBytes > Self.maxPreInstallBufferedBytes {
+                let error = HTTP2Error.protocolViolation("install 前响应缓冲超过上限")
+                terminalError = error
+                drainPending(with: error)
+                events = [.failure(error)]
+                bufferedEventBytes = 0
+                client?.cancelRequest(streamID)
+                client?.forgetRequest(streamID)
+                return
+            }
+        }
+        switch event {
+        case .headers, .body:
+            if installed { dispatch(event) } else { events.append(event) }
+        case .finish:
+            let error = HTTP2Error.streamClosed("流已结束")
+            terminalError = error
+            if installed {
+                dispatch(.finish)
+            } else {
+                drainPending(with: error)
+                events.append(.finish)
+            }
+        case .failure(let error):
+            fail(error)
         }
     }
 
     private func dispatch(_ event: Event) {
         guard !closed else { return }
         switch event {
-        case .headers(let fields): onHeaders?(fields)
-        case .body(let data): onBody?(data)
+        case .headers(let fields):
+            onHeaders?(fields)
+        case .body(let data):
+            onBody?(data)
         case .finish:
-            if !closed {
-                closed = true
-                onFinish?()
-            }
+            closed = true
+            drainPending(with: HTTP2Error.streamClosed("流已结束"))
+            let handler = onFinish
+            clearHandlers()
+            handler?()
         case .failure(let error):
-            if !closed {
-                closed = true
-                onFailure?(error)
-            }
+            closed = true
+            drainPending(with: error)
+            let handler = onFailure
+            clearHandlers()
+            handler?(error)
         }
         if closed { client?.forgetRequest(streamID) }
+    }
+
+    private func clearHandlers() {
+        onHeaders = nil
+        onBody = nil
+        onFailure = nil
+        onFinish = nil
+        events.removeAll()
+        bufferedEventBytes = 0
+    }
+
+    /// 终态在同一队列块里排空所有排队中与已交给 bridge 的写完成回调。
+    private func drainPending(with error: Error) {
+        let inflight = Array(inFlightWrites.values)
+        inFlightWrites.removeAll()
+        var queued: [((Error?) -> Void)?] = []
+        if pendingHead < pending.count {
+            queued.reserveCapacity(pending.count - pendingHead)
+            for index in pendingHead..<pending.count {
+                queued.append(pending[index].completion)
+            }
+        }
+        pending.removeAll()
+        pendingHead = 0
+        for completion in inflight { completion(error) }
+        for completion in queued { completion?(error) }
     }
 
     // MARK: 发送
 
     func sendBody(_ data: Data, completion: @escaping (Error?) -> Void) {
         queue.async {
+            if let error = self.terminalError {
+                completion(error)
+                return
+            }
             guard !self.closed else {
                 completion(HTTP2Error.streamClosed("流已关闭"))
                 return
@@ -220,7 +533,9 @@ final class HTTP2Request: @unchecked Sendable {
 
     func finishSend() {
         queue.async {
-            guard !self.sendFinished, !self.closed else { return }
+            guard !self.sendFinished, !self.closed, self.terminalError == nil else {
+                return
+            }
             self.sendFinished = true
             self.flush()
         }
@@ -231,17 +546,16 @@ final class HTTP2Request: @unchecked Sendable {
             guard !self.closed else { return }
             self.closed = true
             let error = HTTP2Error.streamClosed("请求已取消")
-            let queued = Array(self.pending[self.pendingHead...])
-            self.pending.removeAll()
-            self.pendingHead = 0
-            for chunk in queued { chunk.completion?(error) }
+            self.terminalError = error
+            self.drainPending(with: error)
+            self.clearHandlers()
             self.client?.cancelRequest(self.streamID)
             self.client?.forgetRequest(self.streamID)
         }
     }
 
     fileprivate func flush() {
-        guard let client, !closed else { return }
+        guard let client, !closed, terminalError == nil else { return }
         while pendingHead < pending.count {
             var chunk = pending[pendingHead]
             let alreadyConsumed = Int(client.connectionSendWindow)
@@ -265,8 +579,6 @@ final class HTTP2Request: @unchecked Sendable {
                 flags |= HTTP2Flag.endStream
                 endStreamQueued = true
             }
-            client.sendDataFrame(streamID: self.streamID, payload: payload,
-                                 flags: flags)
             if last {
                 let completion = chunk.completion
                 pending[pendingHead].data = Data()
@@ -279,9 +591,22 @@ final class HTTP2Request: @unchecked Sendable {
                     pending.removeFirst(pendingHead)
                     pendingHead = 0
                 }
-                completion?(nil)
+                if let completion {
+                    let token = nextWriteToken
+                    nextWriteToken += 1
+                    inFlightWrites[token] = completion
+                    client.sendDataFrame(streamID: self.streamID,
+                                         payload: payload, flags: flags) { [weak self] error in
+                        self?.finishInFlightWrite(token: token, error: error)
+                    }
+                } else {
+                    client.sendDataFrame(streamID: self.streamID,
+                                         payload: payload, flags: flags)
+                }
             } else {
                 pending[pendingHead] = chunk
+                client.sendDataFrame(streamID: self.streamID,
+                                     payload: payload, flags: flags)
             }
         }
         if sendFinished && pendingHead == pending.count && !endStreamQueued {
@@ -291,8 +616,36 @@ final class HTTP2Request: @unchecked Sendable {
         }
     }
 
+    /// bridge 写回调已投递回客户端队列：只对仍登记的完成回调生效。
+    private func finishInFlightWrite(token: Int, error: Error?) {
+        guard let completion = inFlightWrites.removeValue(forKey: token) else { return }
+        if let error {
+            completion(error)
+            return
+        }
+        if let terminalError {
+            completion(terminalError)
+            return
+        }
+        if closed {
+            completion(HTTP2Error.streamClosed("流已关闭"))
+            return
+        }
+        if let failure = client?.failureError {
+            completion(failure)
+            return
+        }
+        completion(nil)
+    }
+
     fileprivate func adjustSendWindow(_ delta: Int) {
-        streamSendWindow += delta
+        let (newWindow, overflow) = streamSendWindow.addingReportingOverflow(delta)
+        guard !overflow, newWindow <= 0x7fff_ffff else {
+            client?.resetStream(streamID: streamID, errorCode: HTTP2ErrorCode.flowControlError)
+            fail(HTTP2Error.protocolViolation("流发送窗口超过 2^31-1"))
+            return
+        }
+        streamSendWindow = newWindow
         flush()
     }
 
@@ -300,6 +653,47 @@ final class HTTP2Request: @unchecked Sendable {
         maxFrameSize = value
         flush()
     }
+
+    // MARK: 接收窗口
+
+    fileprivate func receiveWindowAllows(_ count: Int) -> Bool {
+        count <= receiveWindow
+    }
+
+    fileprivate func commitReceiveWindow(_ count: Int) {
+        receiveWindow -= count
+    }
+
+    fileprivate func restoreReceiveWindow(_ count: Int) -> Bool {
+        guard count > 0 else { return true }
+        let (value, overflow) = receiveWindow.addingReportingOverflow(count)
+        guard !overflow, value <= 0x7fff_ffff else { return false }
+        receiveWindow = value
+        return true
+    }
+
+    fileprivate func noteUnackedReceiveBytes(_ count: Int) -> Bool {
+        guard count > 0 else { return true }
+        let (value, overflow) = unackedReceiveBytes.addingReportingOverflow(count)
+        guard !overflow, value <= 0x7fff_ffff else { return false }
+        unackedReceiveBytes = value
+        return true
+    }
+
+    /// 只回补实际在途的接收字节，忽略消费方多报的部分，避免窗口被放大。
+    fileprivate func takeAcknowledgedReceiveBytes(_ count: Int) -> Int {
+        let taken = min(max(count, 0), unackedReceiveBytes)
+        unackedReceiveBytes -= taken
+        return taken
+    }
+
+    fileprivate func takeUnackedReceiveBytesOnClose() -> Int {
+        let count = unackedReceiveBytes
+        unackedReceiveBytes = 0
+        return count
+    }
+
+    // MARK: 事件入口
 
     fileprivate func receiveHeaders(_ fields: [(String, String)], endStream: Bool) {
         emit(.headers(fields))
@@ -315,7 +709,14 @@ final class HTTP2Request: @unchecked Sendable {
     }
 
     fileprivate func fail(_ error: Error) {
-        emit(.failure(error))
+        guard terminalError == nil, !closed else { return }
+        terminalError = error
+        if installed {
+            dispatch(.failure(error))
+            return
+        }
+        drainPending(with: error)
+        events.append(.failure(error))
     }
 
     fileprivate var isClosed: Bool { closed }
@@ -326,32 +727,47 @@ final class HTTP2Request: @unchecked Sendable {
 final class HTTP2Client: @unchecked Sendable {
     /// 可选协议级异常诊断回调（由 NE 主控挂接，独立单测默认 nil 零开销）。
     nonisolated(unsafe) static var diagnosticSink: (@Sendable (_ stage: String, _ message: String) -> Void)?
+    /// 默认流接收窗口；MITM h2 上游等普通请求使用。
+    static let defaultReceiveWindow = 16 * 1024 * 1024
+    /// 隧道流（CONNECT / MASQUE）的接收窗口，同时是上层接收缓冲的硬上限：
+    /// 手动窗口只在上层交付后回补，未消费字节占满该窗口后对端即被流控阻塞。
+    static let tunnelReceiveWindow = 1024 * 1024
+    private static let connectionReceiveWindow = 32 * 1024 * 1024
+    /// 本端 SETTINGS_MAX_FRAME_SIZE，同时是入站帧长的硬上限。
+    private static let localMaxFrameSize = 65_536
+
     private let queue = DispatchQueue(label: "masque.h2.client")
-    /// TLS 传输抽象：默认实现是 HTTP2TLSStream 的零逻辑适配（行为不变）；
+    /// TLS 传输抽象：默认实现是 `H2DefaultTLSBridge`；
     /// TrustTunnel 的 ech-opts/client-fingerprint 会注入 BoringTLS/RealityTLS
     /// 的 ProxyStream 桥（见 ne/Proxy/TrustTunnel/H2TLSBridge.swift）。
     private let bridge: H2TLSBridge
     private let host: String
     private let port: UInt16
     private let proxyAuthorization: String?
+    private let initialReceiveWindow: Int
 
     private var started = false
     private var ready = false
     private var failed: Error?
     private var closing = false
-    // failed/closing 只在客户队列上写，池 checkout 在其它执行器上读，须经锁读镜像。
+    // failed/closing/exhausted 只在客户队列上写，池 checkout 在其它执行器上读，须经锁读镜像。
     private let livenessLock = NSLock()
     private var failedFlag = false
     private var closedFlag = false
-    private var startCompletion: ((Error?) -> Void)?
+    private var exhaustedFlag = false
+    private var startCompletions: [(Error?) -> Void] = []
 
     private var nextStreamID = 1
+    private var lastAllocatedStreamID = 0
+    private var streamIDExhausted = false
     private var requests: [Int: HTTP2Request] = [:]
     private var remoteSettingsReceived = false
     private var remoteExtendedConnect = false
     private var remoteInitialWindow = 65535
     private var remoteMaxFrameSize = 16384
+    private var remoteMaxConcurrentStreams = Int.max
     fileprivate var connectionSendWindow = 65535
+    private var connectionReceiveWindow = HTTP2Client.connectionReceiveWindow
     private var decoder = HPACKDecoder()
     private var incoming = Data()
     private var incomingOffset = 0
@@ -380,6 +796,7 @@ final class HTTP2Client: @unchecked Sendable {
     private struct PendingConnect {
         let authority: String
         let extraHeaders: [(String, String)]
+        let manualReceiveWindow: Bool
         let completion: (Result<HTTP2Request, Error>) -> Void
     }
     private var pendingConnects: [PendingConnect] = []
@@ -401,18 +818,22 @@ final class HTTP2Client: @unchecked Sendable {
          skipVerify: Bool,
          allowMissingALPN: Bool = false,
          proxyAuthorization: String? = nil,
+         initialReceiveWindow: Int = HTTP2Client.defaultReceiveWindow,
+         rootCADER: Data? = nil,
          bridgeFactory: ((DispatchQueue) -> H2TLSBridge)? = nil) {
         self.host = host
         self.port = port
         self.proxyAuthorization = proxyAuthorization
+        self.initialReceiveWindow = initialReceiveWindow
         if let bridgeFactory {
             self.bridge = bridgeFactory(queue)
         } else {
-            self.bridge = H2DefaultTLSBridge(stream: HTTP2TLSStream(
+            self.bridge = H2DefaultTLSBridge(
                 host: host, port: port, sni: sni.isEmpty ? nil : sni,
                 privateKeyDER: privateKeyDER, certificateDER: certificateDER,
                 pinnedServerKeyDER: pinnedServerKeyDER, skipVerify: skipVerify,
-                allowMissingALPN: allowMissingALPN, queue: queue))
+                allowMissingALPN: allowMissingALPN, queue: queue,
+                rootCADER: rootCADER)
         }
     }
 
@@ -420,59 +841,91 @@ final class HTTP2Client: @unchecked Sendable {
         bridge.handshakeMilliseconds
     }
 
-    /// 连接已失败或已关闭；供池在任意执行器上同步判断条目是否可复用。
+    var negotiatedALPN: String? {
+        bridge.negotiatedALPN
+    }
+
+    fileprivate var failureError: Error? { failed }
+
+    /// 连接已失败、已关闭或流 ID 已耗尽；供池在任意执行器上同步判断条目是否可复用。
     var isFailed: Bool {
         livenessLock.lock()
         defer { livenessLock.unlock() }
-        return failedFlag || closedFlag
+        return failedFlag || closedFlag || exhaustedFlag
+    }
+
+    /// start()/open*() 在客户队列内统一检查终态，避免 close()/fail() 竞态时回调丢失。
+    private func terminalErrorForNewWork() -> Error? {
+        if let failed { return failed }
+        if closing { return HTTP2Error.streamClosed("连接已关闭") }
+        if streamIDExhausted { return HTTP2Error.connection("客户端流 ID 已耗尽") }
+        return nil
     }
 
     func start(completion: @escaping (Error?) -> Void) {
         queue.async {
-            if let failed = self.failed { completion(failed); return }
-            if self.ready { completion(nil); return }
-            self.startCompletion = completion
+            if let error = self.terminalErrorForNewWork() {
+                completion(error)
+                return
+            }
+            if self.ready {
+                completion(nil)
+                return
+            }
+            self.startCompletions.append(completion)
             guard !self.started else { return }
             self.started = true
 
             self.bridge.handshakeHandler = { [weak self] error in
                 guard let self else { return }
-                if let error {
-                    self.fail(error)
-                    return
-                }
-                self.sendConnectionPreface()
-                self.ready = true
-                self.startPingTimer()
-                if let completion = self.startCompletion {
-                    self.startCompletion = nil
-                    completion(nil)
-                }
-                // CONNECT-IP 不依赖服务端 SETTINGS，可以先提交。
-                self.processPendingOpens()
-                self.processPendingConnects()
-                self.processPendingRequests()
+                self.queue.async { self.handleHandshake(error) }
             }
             self.bridge.dataHandler = { [weak self] data in
                 guard let self else { return }
-                self.receive(data)
+                self.queue.async { self.handleBridgeData(data) }
             }
             self.bridge.failureHandler = { [weak self] error in
                 guard let self else { return }
-                self.fail(error)
+                self.queue.async { self.fail(error) }
             }
             self.bridge.start()
         }
     }
 
+    private func handleHandshake(_ error: Error?) {
+        if let error {
+            fail(error)
+            return
+        }
+        guard !closing, failed == nil, !ready else { return }
+        sendConnectionPreface()
+        ready = true
+        startPingTimer()
+        let completions = startCompletions
+        startCompletions.removeAll()
+        for completion in completions { completion(nil) }
+        // CONNECT-IP 不依赖服务端 SETTINGS，可以先提交。
+        processPendingOpens()
+        processPendingConnects()
+        processPendingRequests()
+    }
+
+    /// bridge 的数据回调统一投递回客户队列后再进帧解析与 HPACK 解码。
+    private func handleBridgeData(_ data: Data) {
+        guard !closing, failed == nil else { return }
+        receive(data)
+    }
+
     /// 普通 CONNECT：`:method=CONNECT` + `:authority`，不带 `:scheme`/`:path`。
     /// `extraHeaders` 用于 `proxy-authorization` / `user-agent` 等。
+    /// `manualReceiveWindow=true` 时由调用方在消费后回补窗口（TrustTunnel 隧道流）。
     func openConnect(authority: String,
                      extraHeaders: [(String, String)],
+                     manualReceiveWindow: Bool = false,
                      completion: @escaping (Result<HTTP2Request, Error>) -> Void) {
         queue.async {
-            if let failed = self.failed {
-                completion(.failure(failed))
+            if let error = self.terminalErrorForNewWork() {
+                completion(.failure(error))
                 return
             }
             // 伪头由这里唯一负责；extraHeaders 只允许普通字段。否则
@@ -484,6 +937,7 @@ final class HTTP2Client: @unchecked Sendable {
             }
             self.pendingConnects.append(PendingConnect(
                 authority: authority, extraHeaders: extraHeaders,
+                manualReceiveWindow: manualReceiveWindow,
                 completion: completion))
             if !self.started { self.start { _ in } }
             self.processPendingConnects()
@@ -498,8 +952,8 @@ final class HTTP2Client: @unchecked Sendable {
                      manualReceiveWindow: Bool = false,
                      completion: @escaping (Result<HTTP2Request, Error>) -> Void) {
         queue.async {
-            if let failed = self.failed {
-                completion(.failure(failed))
+            if let error = self.terminalErrorForNewWork() {
+                completion(.failure(error))
                 return
             }
             guard headers.contains(where: { $0.0 == ":method" }),
@@ -516,51 +970,125 @@ final class HTTP2Client: @unchecked Sendable {
         }
     }
 
-    private func processPendingRequests() {
-        guard ready, failed == nil, !closing else { return }
-        let opens = pendingRequests
-        pendingRequests = []
-        for open in opens {
-            let streamID = nextStreamID
-            nextStreamID += 2
-            let request = HTTP2Request(client: self, streamID: streamID,
-                                       queue: queue,
-                                       initialWindow: remoteInitialWindow,
-                                       manualReceiveWindow: open.manualReceiveWindow)
-            requests[streamID] = request
-            sendHeaders(streamID: streamID, headers: open.headers,
-                        endStream: open.endStream)
-            open.completion(.success(request))
+    private func availableStreamSlots() -> Int {
+        guard remoteMaxConcurrentStreams < Int.max else { return Int.max }
+        return max(0, remoteMaxConcurrentStreams - requests.count)
+    }
+
+    private func allocateStreamID() -> Int? {
+        guard nextStreamID <= 0x7fff_ffff else { return nil }
+        let streamID = nextStreamID
+        nextStreamID += 2
+        lastAllocatedStreamID = streamID
+        return streamID
+    }
+
+    /// 客户端流 ID 用尽：按 RFC 9113 §5.1.1/§6.8 停止开新流、发 GOAWAY(NO_ERROR)，
+    /// 等在途流自然结束后关闭连接。
+    private func exhaustStreamIDs() {
+        guard !streamIDExhausted else { return }
+        streamIDExhausted = true
+        livenessLock.lock()
+        exhaustedFlag = true
+        livenessLock.unlock()
+        Self.diagnosticSink?("h2_stream_id_exhausted", "last=\(lastAllocatedStreamID)")
+        let error = HTTP2Error.connection("客户端流 ID 已耗尽")
+        failPendingStreams(error)
+        var payload = Data()
+        payload.appendBigEndian(0) // 本端不接收服务端 push，服务端发起流最高号为 0
+        payload.appendBigEndian(HTTP2ErrorCode.noError)
+        sendFrame(type: .goaway, flags: 0, streamID: 0, payload: payload) { [weak self] _ in
+            guard let self else { return }
+            if self.requests.isEmpty { self.close() }
         }
     }
 
+    private func failPendingStreams(_ error: Error) {
+        let opens = pendingOpens
+        pendingOpens.removeAll()
+        for open in opens { open.completion(.failure(error)) }
+        let connects = pendingConnects
+        pendingConnects.removeAll()
+        for open in connects { open.completion(.failure(error)) }
+        let reqs = pendingRequests
+        pendingRequests.removeAll()
+        for open in reqs { open.completion(.failure(error)) }
+    }
+
+    private func makeRequest(streamID: Int,
+                             manualReceiveWindow: Bool) -> HTTP2Request {
+        HTTP2Request(client: self, streamID: streamID, queue: queue,
+                     initialWindow: remoteInitialWindow,
+                     initialReceiveWindow: initialReceiveWindow,
+                     manualReceiveWindow: manualReceiveWindow)
+    }
+
+    private func processPendingRequests() {
+        guard ready, failed == nil, !closing, !streamIDExhausted else { return }
+        let opens = pendingRequests
+        pendingRequests = []
+        var remaining: [PendingRequest] = []
+        var slots = availableStreamSlots()
+        for (index, open) in opens.enumerated() {
+            if slots <= 0 {
+                remaining.append(contentsOf: opens[index...])
+                break
+            }
+            guard let streamID = allocateStreamID() else {
+                remaining.append(contentsOf: opens[index...])
+                pendingRequests = remaining
+                exhaustStreamIDs()
+                return
+            }
+            let request = makeRequest(streamID: streamID,
+                                      manualReceiveWindow: open.manualReceiveWindow)
+            requests[streamID] = request
+            sendHeaders(streamID: streamID, headers: open.headers,
+                        endStream: open.endStream)
+            slots -= 1
+            open.completion(.success(request))
+        }
+        pendingRequests = remaining
+    }
+
     private func processPendingConnects() {
-        guard ready, failed == nil, !closing else { return }
+        guard ready, failed == nil, !closing, !streamIDExhausted else { return }
         let connects = pendingConnects
         pendingConnects = []
-        for open in connects {
-            let streamID = nextStreamID
-            nextStreamID += 2
+        var remaining: [PendingConnect] = []
+        var slots = availableStreamSlots()
+        for (index, open) in connects.enumerated() {
+            if slots <= 0 {
+                remaining.append(contentsOf: connects[index...])
+                break
+            }
+            guard let streamID = allocateStreamID() else {
+                remaining.append(contentsOf: connects[index...])
+                pendingConnects = remaining
+                exhaustStreamIDs()
+                return
+            }
             var headers: [(String, String)] = [
                 (":method", "CONNECT"),
                 (":authority", open.authority),
             ]
             headers.append(contentsOf: open.extraHeaders)
-            let request = HTTP2Request(client: self, streamID: streamID,
-                                       queue: queue,
-                                       initialWindow: remoteInitialWindow)
+            let request = makeRequest(streamID: streamID,
+                                      manualReceiveWindow: open.manualReceiveWindow)
             requests[streamID] = request
             sendHeaders(streamID: streamID, headers: headers, endStream: false)
+            slots -= 1
             open.completion(.success(request))
         }
+        pendingConnects = remaining
     }
 
     func open(kind: MASQUERequestKind, host: String, port: UInt16,
               uri: MASQUEIPRequestURI?,
               completion: @escaping (Result<HTTP2Request, Error>) -> Void) {
         queue.async {
-            if let failed = self.failed {
-                completion(.failure(failed))
+            if let error = self.terminalErrorForNewWork() {
+                completion(.failure(error))
                 return
             }
             self.pendingOpens.append(PendingOpen(
@@ -572,14 +1100,15 @@ final class HTTP2Client: @unchecked Sendable {
     }
 
     private func processPendingOpens() {
-        guard ready, failed == nil, !closing else { return }
+        guard ready, failed == nil, !closing, !streamIDExhausted else { return }
         let opens = pendingOpens
         pendingOpens = []
         var remaining: [PendingOpen] = []
-        for open in opens {
+        var slots = availableStreamSlots()
+        for (index, open) in opens.enumerated() {
             switch open.kind {
             case .ip:
-                submit(open)
+                break
             case .udp:
                 if !remoteSettingsReceived {
                     remaining.append(open)
@@ -592,19 +1121,29 @@ final class HTTP2Client: @unchecked Sendable {
                         + "无法承载 CONNECT-UDP")))
                     continue
                 }
-                submit(open)
             case .tcp:
                 open.completion(.failure(HTTP2Error.unsupported(
                     "h2 模式没有 L4 TCP 字节流；"
                     + "TCP 请用 network=h3-l4proxy，或用 CONNECT-IP L3")))
+                continue
             }
+            if slots <= 0 {
+                remaining.append(contentsOf: opens[index...])
+                break
+            }
+            guard let streamID = allocateStreamID() else {
+                remaining.append(contentsOf: opens[index...])
+                pendingOpens = remaining
+                exhaustStreamIDs()
+                return
+            }
+            submit(open, streamID: streamID)
+            slots -= 1
         }
         pendingOpens = remaining
     }
 
-    private func submit(_ open: PendingOpen) {
-        let streamID = nextStreamID
-        nextStreamID += 2
+    private func submit(_ open: PendingOpen, streamID: Int) {
         var headers: [(String, String)] = [(":method", "CONNECT")]
         switch open.kind {
         case .ip:
@@ -629,9 +1168,7 @@ final class HTTP2Client: @unchecked Sendable {
         if let proxyAuthorization, !proxyAuthorization.isEmpty {
             headers.append(("proxy-authorization", proxyAuthorization))
         }
-        let request = HTTP2Request(client: self, streamID: streamID,
-                                   queue: queue,
-                                   initialWindow: remoteInitialWindow)
+        let request = makeRequest(streamID: streamID, manualReceiveWindow: true)
         requests[streamID] = request
         let loggedHeaders = headers.map {
             $0.0 == "proxy-authorization" ? ($0.0, "<redacted>") : $0
@@ -654,18 +1191,19 @@ final class HTTP2Client: @unchecked Sendable {
     private func sendConnectionPreface() {
         var data = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         var settings = Data()
-        appendSetting(&settings, .initialWindowSize, 16 * 1024 * 1024)
+        appendSetting(&settings, .initialWindowSize, UInt32(initialReceiveWindow))
         appendSetting(&settings, .maxConcurrentStreams, 128)
-        appendSetting(&settings, .maxFrameSize, 65536)
+        appendSetting(&settings, .maxFrameSize, UInt32(Self.localMaxFrameSize))
         appendSetting(&settings, .enablePush, 0)
         data.append(frame(type: .settings, flags: 0, streamID: 0,
                           payload: settings))
         // 连接级接收窗口从 65535 扩到 32 MiB。
         var windowUpdate = Data()
-        windowUpdate.appendBigEndian(UInt32(32 * 1024 * 1024 - 65535))
+        windowUpdate.appendBigEndian(UInt32(
+            Self.connectionReceiveWindow - 65_535))
         data.append(frame(type: .windowUpdate, flags: 0, streamID: 0,
                           payload: windowUpdate))
-        bridge.write(data) { _ in }
+        writeBridge(data)
     }
 
     private func appendSetting(_ data: inout Data, _ id: HTTP2SettingID,
@@ -700,22 +1238,63 @@ final class HTTP2Client: @unchecked Sendable {
         }
     }
 
-    fileprivate func sendDataFrame(streamID: Int, payload: Data, flags: UInt8) {
+    fileprivate func sendDataFrame(streamID: Int, payload: Data, flags: UInt8,
+                                   onWritten: ((Error?) -> Void)? = nil) {
         sendFrame(type: .data, flags: flags, streamID: streamID,
-                  payload: payload)
+                  payload: payload, onWritten: onWritten)
     }
 
     fileprivate func consumeConnectionWindow(_ count: Int) {
         connectionSendWindow -= count
     }
 
+    /// 所有写路径统一检查 bridge 错误：非空时投递回客户队列触发连接失败，
+    /// 避免 BoringTLSStream 写队列超限等错误被静默吞掉后请求仍误报成功。
+    private func writeBridge(_ data: Data, onWritten: ((Error?) -> Void)? = nil) {
+        bridge.write(data) { [weak self] error in
+            guard let self else {
+                onWritten?(error)
+                return
+            }
+            self.queue.async {
+                if let error {
+                    onWritten?(error)
+                    self.fail(error)
+                } else {
+                    onWritten?(nil)
+                }
+            }
+        }
+    }
+
     fileprivate func forgetRequest(_ streamID: Int) {
-        requests.removeValue(forKey: streamID)
+        guard let request = requests.removeValue(forKey: streamID) else { return }
+        guard !closing, failed == nil else { return }
+        let unacked = request.takeUnackedReceiveBytesOnClose()
+        if unacked > 0 {
+            guard restoreConnectionReceiveWindow(unacked) else {
+                fail(HTTP2Error.protocolViolation("连接接收窗口回补溢出"))
+                return
+            }
+            enqueueConnectionWindowUpdate(unacked)
+            flushPendingWindowUpdates()
+        }
+        if streamIDExhausted {
+            if requests.isEmpty { close() }
+            return
+        }
+        processPendingOpens()
+        processPendingConnects()
+        processPendingRequests()
     }
 
     fileprivate func cancelRequest(_ streamID: Int) {
+        resetStream(streamID: streamID, errorCode: HTTP2ErrorCode.cancel)
+    }
+
+    fileprivate func resetStream(streamID: Int, errorCode: UInt32) {
         var payload = Data()
-        payload.appendBigEndian(UInt32(0x8))  // CANCEL
+        payload.appendBigEndian(errorCode)
         sendFrame(type: .rstStream, flags: 0, streamID: streamID,
                   payload: payload)
     }
@@ -748,9 +1327,10 @@ final class HTTP2Client: @unchecked Sendable {
     }
 
     private func sendFrame(type: HTTP2FrameType, flags: UInt8,
-                           streamID: Int, payload: Data) {
-        bridge.write(frame(type: type, flags: flags, streamID: streamID,
-                               payload: payload)) { _ in }
+                           streamID: Int, payload: Data,
+                           onWritten: ((Error?) -> Void)? = nil) {
+        writeBridge(frame(type: type, flags: flags, streamID: streamID,
+                          payload: payload), onWritten: onWritten)
     }
 
     // MARK: 接收
@@ -775,11 +1355,18 @@ final class HTTP2Client: @unchecked Sendable {
                 | UInt32(incoming[base + 6]) << 16
                 | UInt32(incoming[base + 7]) << 8
                 | UInt32(incoming[base + 8])) & 0x7fffffff
-            guard length <= 16 * 1024 * 1024 else {
-                fail(HTTP2Error.protocolViolation("帧长度 \(length) 过大"))
+            guard length <= Self.localMaxFrameSize else {
+                fail(HTTP2Error.protocolViolation(
+                    "帧长度 \(length) 超过本端广告上限 \(Self.localMaxFrameSize)"))
                 return
             }
             guard incoming.count - incomingOffset >= 9 + length else { break }
+            if awaitingContinuation
+                && typeValue != HTTP2FrameType.continuation.rawValue {
+                fail(HTTP2Error.protocolViolation(
+                    "CONTINUATION 序列被非 CONTINUATION 帧打断"))
+                return
+            }
             let payloadStart = base + 9
             let payload: Data = length == 0
                 ? Data()
@@ -817,40 +1404,10 @@ final class HTTP2Client: @unchecked Sendable {
         }
         switch type {
         case .data:
-            guard let request = requests[streamID] else {
-                if !payload.isEmpty {
-                    enqueueConnectionWindowUpdate(payload.count)
-                }
-                return
-            }
-            var data = payload
-            if flags & HTTP2Flag.padded != 0 {
-                guard !payload.isEmpty else {
-                    fail(HTTP2Error.protocolViolation("带 padding 的 DATA 为空"))
-                    return
-                }
-                let pad = Int(payload[payload.startIndex])
-                guard 1 + pad <= payload.count else {
-                    fail(HTTP2Error.protocolViolation("DATA padding 非法"))
-                    return
-                }
-                data = payload.subdata(in: (payload.startIndex + 1)..<(payload.endIndex - pad))
-            }
-            if !data.isEmpty {
-                request.receiveData(data)
-            }
-            // 手动模式把回补推迟到消费方交付字节，避免窗口被收方缓冲无限透支。
-            if !payload.isEmpty, !request.manualReceiveWindow {
-                updateReceiveWindow(streamID: streamID, count: payload.count)
-            }
-            if flags & HTTP2Flag.endStream != 0 { request.receiveEndStream() }
+            handleDataFrame(flags: flags, streamID: streamID, payload: payload)
         case .headers:
             guard streamID != 0 else {
                 fail(HTTP2Error.protocolViolation("HEADERS 的流号是 0"))
-                return
-            }
-            if awaitingContinuation {
-                fail(HTTP2Error.protocolViolation("CONTINUATION 序列被插入"))
                 return
             }
             var offset = 0
@@ -877,6 +1434,10 @@ final class HTTP2Client: @unchecked Sendable {
             let end = payload.count - padding
             let block = payload.subdata(
                 in: (payload.startIndex + offset)..<(payload.startIndex + end))
+            guard block.count <= 262_144 else {
+                fail(HTTP2Error.protocolViolation("HEADERS 帧块超过 256 KiB 上限"))
+                return
+            }
             pendingHeadersBlock = [UInt8](block)
             pendingHeadersStream = streamID
             pendingHeadersEndStream = flags & HTTP2Flag.endStream != 0
@@ -891,18 +1452,33 @@ final class HTTP2Client: @unchecked Sendable {
                 return
             }
             guard pendingHeadersBlock.count + payload.count <= 262_144 else {
-                fail(HTTP2Error.protocolViolation("HEADERS/CONTINUATION 帧块过大"))
+                fail(HTTP2Error.protocolViolation("HEADERS/CONTINUATION 帧块超过 256 KiB 上限"))
                 return
             }
             pendingHeadersBlock.append(contentsOf: payload)
             if flags & HTTP2Flag.endHeaders != 0 { finishHeaders() }
         case .settings:
-            if flags & HTTP2Flag.ack != 0 { return }
+            guard streamID == 0 else {
+                fail(HTTP2Error.protocolViolation("SETTINGS 的流号非 0"))
+                return
+            }
+            if flags & HTTP2Flag.ack != 0 {
+                guard payload.isEmpty else {
+                    fail(HTTP2Error.protocolViolation("SETTINGS ACK 不允许带负载"))
+                    return
+                }
+                return
+            }
+            guard payload.count % 6 == 0 else {
+                fail(HTTP2Error.protocolViolation(
+                    "SETTINGS 长度 \(payload.count) 不是 6 的整数倍"))
+                return
+            }
             applySettings(payload)
             sendFrame(type: .settings, flags: HTTP2Flag.ack, streamID: 0,
                       payload: Data())
         case .windowUpdate:
-            guard payload.count >= 4 else {
+            guard payload.count == 4 else {
                 fail(HTTP2Error.protocolViolation("WINDOW_UPDATE 长度非法"))
                 return
             }
@@ -910,17 +1486,31 @@ final class HTTP2Client: @unchecked Sendable {
                 | UInt32(payload[payload.startIndex + 1]) << 16
                 | UInt32(payload[payload.startIndex + 2]) << 8
                 | UInt32(payload[payload.startIndex + 3])) & 0x7fffffff
-            guard increment > 0 else {
-                fail(HTTP2Error.protocolViolation("WINDOW_UPDATE 增量为 0"))
+            if increment == 0 {
+                if streamID == 0 {
+                    fail(HTTP2Error.protocolViolation("连接 WINDOW_UPDATE 增量为 0"))
+                } else if let request = requests[streamID] {
+                    resetStream(streamID: streamID,
+                                errorCode: HTTP2ErrorCode.protocolError)
+                    request.fail(HTTP2Error.protocolViolation("WINDOW_UPDATE 增量为 0"))
+                }
                 return
             }
             if streamID == 0 {
+                guard connectionSendWindow <= 0x7fff_ffff - increment else {
+                    fail(HTTP2Error.protocolViolation("连接发送窗口超过 2^31-1"))
+                    return
+                }
                 connectionSendWindow += increment
                 flushAll()
             } else if let request = requests[streamID] {
                 request.adjustSendWindow(increment)
             }
         case .ping:
+            guard streamID == 0 else {
+                fail(HTTP2Error.protocolViolation("PING 的流号非 0"))
+                return
+            }
             guard payload.count == 8 else {
                 fail(HTTP2Error.protocolViolation("PING 长度非法"))
                 return
@@ -930,19 +1520,29 @@ final class HTTP2Client: @unchecked Sendable {
                           payload: payload)
             }
         case .rstStream:
+            guard streamID != 0 else {
+                fail(HTTP2Error.protocolViolation("RST_STREAM 的流号是 0"))
+                return
+            }
+            guard payload.count == 4 else {
+                fail(HTTP2Error.protocolViolation("RST_STREAM 长度非法"))
+                return
+            }
             guard let request = requests[streamID] else { return }
-            let code = payload.count >= 4
-                ? UInt32(payload[payload.startIndex]) << 24
-                    | UInt32(payload[payload.startIndex + 1]) << 16
-                    | UInt32(payload[payload.startIndex + 2]) << 8
-                    | UInt32(payload[payload.startIndex + 3])
-                : 0
+            let code = UInt32(payload[payload.startIndex]) << 24
+                | UInt32(payload[payload.startIndex + 1]) << 16
+                | UInt32(payload[payload.startIndex + 2]) << 8
+                | UInt32(payload[payload.startIndex + 3])
             if code != 0 {
                 Self.diagnosticSink?("h2_rst", "stream=\(streamID) code=\(code)")
             }
             request.fail(HTTP2Error.streamClosed(
                 "流被重置 (code=\(code))"))
         case .goaway:
+            guard streamID == 0 else {
+                fail(HTTP2Error.protocolViolation("GOAWAY 的流号非 0"))
+                return
+            }
             guard payload.count >= 8 else {
                 fail(HTTP2Error.protocolViolation("GOAWAY 帧长度非法 (\(payload.count) < 8)"))
                 return
@@ -958,6 +1558,79 @@ final class HTTP2Client: @unchecked Sendable {
         case .priority:
             break
         }
+    }
+
+    /// DATA 的流号、padding 与接收窗口校验；手动窗口只在消费后回补，
+    /// padding 不属于交付数据，收帧时立即回补。
+    private func handleDataFrame(flags: UInt8, streamID: Int, payload: Data) {
+        guard streamID != 0 else {
+            fail(HTTP2Error.protocolViolation("DATA 的流号是 0"))
+            return
+        }
+        var data = payload
+        if flags & HTTP2Flag.padded != 0 {
+            guard !payload.isEmpty else {
+                fail(HTTP2Error.protocolViolation("带 padding 的 DATA 为空"))
+                return
+            }
+            let pad = Int(payload[payload.startIndex])
+            guard 1 + pad <= payload.count else {
+                fail(HTTP2Error.protocolViolation("DATA padding 非法"))
+                return
+            }
+            data = payload.subdata(in: (payload.startIndex + 1)..<(payload.endIndex - pad))
+        }
+        let flowBytes = payload.count
+        let paddingBytes = flowBytes - data.count
+        guard let request = requests[streamID] else {
+            guard flowBytes <= connectionReceiveWindow else {
+                fail(HTTP2Error.protocolViolation("连接接收窗口溢出"))
+                return
+            }
+            if flowBytes > 0 {
+                enqueueConnectionWindowUpdate(flowBytes)
+                flushPendingWindowUpdates()
+            }
+            return
+        }
+        guard flowBytes <= connectionReceiveWindow else {
+            fail(HTTP2Error.protocolViolation("连接接收窗口溢出（流 \(streamID)）"))
+            return
+        }
+        guard request.receiveWindowAllows(flowBytes) else {
+            resetStream(streamID: streamID,
+                        errorCode: HTTP2ErrorCode.flowControlError)
+            request.fail(HTTP2Error.protocolViolation("流 \(streamID) 接收窗口溢出"))
+            if flowBytes > 0 {
+                enqueueConnectionWindowUpdate(flowBytes)
+                flushPendingWindowUpdates()
+            }
+            return
+        }
+        if request.manualReceiveWindow {
+            commitConnectionReceiveWindow(flowBytes)
+            request.commitReceiveWindow(flowBytes)
+            if paddingBytes > 0 {
+                guard restoreConnectionReceiveWindow(paddingBytes),
+                      request.restoreReceiveWindow(paddingBytes) else {
+                    fail(HTTP2Error.protocolViolation("接收窗口回补溢出"))
+                    return
+                }
+                enqueueWindowUpdate(streamID: streamID, count: paddingBytes)
+            }
+            guard request.noteUnackedReceiveBytes(data.count) else {
+                resetStream(streamID: streamID,
+                            errorCode: HTTP2ErrorCode.flowControlError)
+                request.fail(HTTP2Error.protocolViolation("流接收记账溢出"))
+                return
+            }
+        } else if flowBytes > 0 {
+            enqueueWindowUpdate(streamID: streamID, count: flowBytes)
+        }
+        if !data.isEmpty {
+            request.receiveData(data)
+        }
+        if flags & HTTP2Flag.endStream != 0 { request.receiveEndStream() }
     }
 
     private func finishHeaders() {
@@ -998,7 +1671,7 @@ final class HTTP2Client: @unchecked Sendable {
                 let newValue = Int(value)
                 let delta = newValue - remoteInitialWindow
                 remoteInitialWindow = newValue
-                for request in requests.values {
+                for request in Array(requests.values) {
                     request.adjustSendWindow(delta)
                 }
             case .maxFrameSize:
@@ -1007,43 +1680,83 @@ final class HTTP2Client: @unchecked Sendable {
                     return
                 }
                 remoteMaxFrameSize = Int(value)
-                for request in requests.values {
+                for request in Array(requests.values) {
                     request.setMaxFrameSize(remoteMaxFrameSize)
                 }
+            case .maxConcurrentStreams:
+                remoteMaxConcurrentStreams = Int(value)
             case .enableConnectProtocol:
                 remoteExtendedConnect = value == 1
-            case .headerTableSize, .enablePush, .maxConcurrentStreams,
-                 .maxHeaderListSize:
+            case .headerTableSize, .enablePush, .maxHeaderListSize:
                 break
             }
         }
         remoteSettingsReceived = true
         processPendingOpens()
+        processPendingConnects()
+        processPendingRequests()
     }
 
-    private func updateReceiveWindow(streamID: Int, count: Int) {
-        enqueueWindowUpdate(streamID: streamID, count: count)
+    private func commitConnectionReceiveWindow(_ count: Int) {
+        connectionReceiveWindow -= count
     }
 
-    /// 流级与连接级必须成对记账：手动模式在消费时调用本方法一次，
-    /// 自动模式在收帧时调用一次，两路互斥，窗口不会重复累加。
+    private func restoreConnectionReceiveWindow(_ count: Int) -> Bool {
+        guard count > 0 else { return true }
+        let (value, overflow) = connectionReceiveWindow.addingReportingOverflow(count)
+        guard !overflow, value <= 0x7fff_ffff else { return false }
+        connectionReceiveWindow = value
+        return true
+    }
+
     private func enqueueWindowUpdate(streamID: Int, count: Int) {
         guard count > 0 else { return }
         windowUpdateLock.lock()
-        pendingWindowUpdates[streamID, default: 0] += count
-        pendingConnectionWindowUpdate += count
+        let streamSum = pendingWindowUpdates[streamID, default: 0]
+        let connSum = pendingConnectionWindowUpdate
+        let streamOverflow = count > 0x7fff_ffff - streamSum
+        let connOverflow = count > 0x7fff_ffff - connSum
+        if !streamOverflow { pendingWindowUpdates[streamID] = streamSum + count }
+        if !connOverflow { pendingConnectionWindowUpdate = connSum + count }
         windowUpdateLock.unlock()
+        if connOverflow {
+            fail(HTTP2Error.protocolViolation("连接接收窗口更新累计超过 2^31-1"))
+        } else if streamOverflow, let request = requests[streamID] {
+            resetStream(streamID: streamID,
+                        errorCode: HTTP2ErrorCode.flowControlError)
+            request.fail(HTTP2Error.protocolViolation("流接收窗口更新累计超过 2^31-1"))
+        }
     }
 
     private func enqueueConnectionWindowUpdate(_ count: Int) {
         guard count > 0 else { return }
         windowUpdateLock.lock()
-        pendingConnectionWindowUpdate += count
+        let sum = pendingConnectionWindowUpdate
+        let overflow = count > 0x7fff_ffff - sum
+        if !overflow { pendingConnectionWindowUpdate = sum + count }
         windowUpdateLock.unlock()
+        if overflow {
+            fail(HTTP2Error.protocolViolation("连接接收窗口更新累计超过 2^31-1"))
+        }
     }
 
+    /// 流级与连接级必须成对记账：手动模式在消费时调用本方法一次，
+    /// 自动模式在收帧时调用一次，两路互斥，窗口不会重复累加。
     fileprivate func acknowledgeWindowUpdate(streamID: Int, count: Int) {
-        enqueueWindowUpdate(streamID: streamID, count: count)
+        guard !closing, failed == nil, let request = requests[streamID] else { return }
+        let effective = request.takeAcknowledgedReceiveBytes(count)
+        guard effective > 0 else { return }
+        guard restoreConnectionReceiveWindow(effective) else {
+            fail(HTTP2Error.protocolViolation("连接接收窗口回补溢出"))
+            return
+        }
+        guard request.restoreReceiveWindow(effective) else {
+            resetStream(streamID: streamID,
+                        errorCode: HTTP2ErrorCode.flowControlError)
+            request.fail(HTTP2Error.protocolViolation("流接收窗口回补溢出"))
+            return
+        }
+        enqueueWindowUpdate(streamID: streamID, count: effective)
         flushPendingWindowUpdates()
     }
 
@@ -1089,11 +1802,11 @@ final class HTTP2Client: @unchecked Sendable {
                 writeWU(streamID: 0, increment: connectionUpdate)
             }
         }
-        bridge.write(out) { _ in }
+        writeBridge(out)
     }
 
     private func flushAll() {
-        for request in requests.values { request.flush() }
+        for request in Array(requests.values) { request.flush() }
     }
 
     private func startPingTimer() {
@@ -1125,22 +1838,13 @@ final class HTTP2Client: @unchecked Sendable {
         pingTimer?.cancel()
         pingTimer = nil
         bridge.close()
-        let pending = pendingOpens
-        pendingOpens.removeAll()
-        for open in pending { open.completion(.failure(error)) }
-        let connects = pendingConnects
-        pendingConnects.removeAll()
-        for open in connects { open.completion(.failure(error)) }
-        let reqs = pendingRequests
-        pendingRequests.removeAll()
-        for req in reqs { req.completion(.failure(error)) }
+        failPendingStreams(error)
         let snapshot = Array(requests.values)
         for request in snapshot { request.fail(error) }
         requests.removeAll()
-        if let completion = startCompletion {
-            startCompletion = nil
-            completion(error)
-        }
+        let completions = startCompletions
+        startCompletions.removeAll()
+        for completion in completions { completion(error) }
         onFailure?(error)
     }
 
@@ -1160,28 +1864,23 @@ final class HTTP2Client: @unchecked Sendable {
         queue.async {
             guard !self.closing else { return }
             self.closing = true
+            let closeError = HTTP2Error.streamClosed("连接已关闭")
+            if self.failed == nil { self.failed = closeError }
+            self.livenessLock.lock()
+            self.failedFlag = true
+            self.livenessLock.unlock()
             self.pingTimer?.cancel()
             self.pingTimer = nil
             self.bridge.close()
-            let closeError = HTTP2Error.streamClosed("连接已关闭")
-            let pending = self.pendingOpens
-            self.pendingOpens.removeAll()
-            for open in pending { open.completion(.failure(closeError)) }
-            let connects = self.pendingConnects
-            self.pendingConnects.removeAll()
-            for open in connects { open.completion(.failure(closeError)) }
-            let reqs = self.pendingRequests
-            self.pendingRequests.removeAll()
-            for req in reqs { req.completion(.failure(closeError)) }
+            self.failPendingStreams(closeError)
             let snapshot = Array(self.requests.values)
             for request in snapshot {
                 request.fail(closeError)
             }
             self.requests.removeAll()
-            if let completion = self.startCompletion {
-                self.startCompletion = nil
-                completion(closeError)
-            }
+            let completions = self.startCompletions
+            self.startCompletions.removeAll()
+            for completion in completions { completion(closeError) }
         }
     }
 }
@@ -1197,24 +1896,30 @@ extension Data {
 
 /// 基于 `NWConnection` 的 TLS 桥接，供 `HTTP2Client` 复用于 DoH 长连接（支持 `requiredInterface` 与 ALPN 协商检查）。
 final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
+    private static let handshakeTimeout: TimeInterval = 15
     private let host: String
     private let port: UInt16
     private let iface: NWInterface
     private let queue: DispatchQueue
-    private var conn: NWConnection?
+    private let skipVerify: Bool
+    private var conn: ManagedNWConnection?
     private var closed = false
     private var handshakeStartedAt: Date?
+    private var timeoutItem: DispatchWorkItem?
     private(set) var handshakeMilliseconds: Double = 0
+    private(set) var negotiatedALPN: String?
 
     var handshakeHandler: ((Error?) -> Void)?
     var dataHandler: ((Data) -> Void)?
     var failureHandler: ((Error) -> Void)?
 
-    init(host: String, port: UInt16, iface: NWInterface, queue: DispatchQueue) {
+    init(host: String, port: UInt16, iface: NWInterface,
+         queue: DispatchQueue, skipVerify: Bool = false) {
         self.host = host
         self.port = port
         self.iface = iface
         self.queue = queue
+        self.skipVerify = skipVerify
     }
 
     func start() {
@@ -1223,6 +1928,11 @@ final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
             self.handshakeStartedAt = Date()
             let tls = NWProtocolTLS.Options()
             sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, self.host)
+            if self.skipVerify {
+                sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, complete in
+                    complete(true)
+                }, self.queue)
+            }
             sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "h2")
             sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
             let tcp = NWProtocolTCP.Options()
@@ -1230,48 +1940,67 @@ final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
             let params = NWParameters(tls: tls, tcp: tcp)
             params.requiredInterface = self.iface
             guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
-                self.handshakeHandler?(DoHHTTP2Error.transport("invalid port"))
+                self.fail(DoHHTTP2Error.transport("invalid port"))
                 return
             }
-            let c = NWConnection(host: NWEndpoint.Host(self.host), port: nwPort, using: params)
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.fail(DoHHTTP2Error.transport(
+                    "TLS 握手超时（\(Int(Self.handshakeTimeout))s）"))
+            }
+            self.timeoutItem = timeout
+            self.queue.asyncAfter(deadline: .now() + Self.handshakeTimeout,
+                                  execute: timeout)
+            let c = ManagedNWConnection(host: NWEndpoint.Host(self.host), port: nwPort, using: params)
             self.conn = c
-            c.stateUpdateHandler = { [weak self] st in
-                guard let self, !self.closed else { return }
+            c.stateUpdateHandler = { [weak self, weak c] st in
+                guard let self, let c, !self.closed else { return }
                 switch st {
                 case .ready:
                     if let started = self.handshakeStartedAt {
                         self.handshakeMilliseconds = Date().timeIntervalSince(started) * 1000
                     }
-                    let alpnOK: Bool = {
+                    let negotiated: String? = {
                         guard let meta = c.metadata(definition: NWProtocolTLS.definition)
-                                as? NWProtocolTLS.Metadata else { return false }
-                        let proto = sec_protocol_metadata_get_negotiated_protocol(meta.securityProtocolMetadata)
-                        guard let proto else { return false }
-                        return String(cString: proto) == "h2"
+                                as? NWProtocolTLS.Metadata else { return nil }
+                        guard let proto = sec_protocol_metadata_get_negotiated_protocol(
+                            meta.securityProtocolMetadata) else { return nil }
+                        return String(cString: proto)
                     }()
-                    guard alpnOK else {
-                        self.closed = true
-                        c.cancel()
-                        self.handshakeHandler?(DoHHTTP2Error.alpnNotH2)
+                    self.negotiatedALPN = negotiated
+                    guard negotiated == "h2" else {
+                        self.fail(DoHHTTP2Error.alpnNotH2)
                         return
                     }
+                    self.timeoutItem?.cancel()
+                    self.timeoutItem = nil
                     let hh = self.handshakeHandler
                     self.handshakeHandler = nil
                     hh?(nil)
                     self.readLoop()
                 case .failed(let err):
-                    self.closed = true
-                    if let hh = self.handshakeHandler {
-                        self.handshakeHandler = nil
-                        hh(err)
-                    } else {
-                        self.failureHandler?(err)
-                    }
+                    self.fail(err)
+                case .cancelled:
+                    self.fail(DoHHTTP2Error.transport("bridge cancelled"))
                 default:
                     break
                 }
             }
             c.start(queue: self.queue)
+        }
+    }
+
+    private func fail(_ error: Error) {
+        guard !closed else { return }
+        closed = true
+        timeoutItem?.cancel()
+        timeoutItem = nil
+        conn?.close()
+        conn = nil
+        if let hh = handshakeHandler {
+            handshakeHandler = nil
+            hh(error)
+        } else {
+            failureHandler?(error)
         }
     }
 
@@ -1283,13 +2012,11 @@ final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
                 self.dataHandler?(data)
             }
             if let err {
-                self.closed = true
-                self.failureHandler?(err)
+                self.fail(err)
                 return
             }
             if complete {
-                self.closed = true
-                self.failureHandler?(HTTP2Error.streamClosed("TLS EOF"))
+                self.fail(HTTP2Error.streamClosed("TLS EOF"))
                 return
             }
             self.readLoop()
@@ -1312,17 +2039,56 @@ final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
         queue.async { [self] in
             guard !self.closed else { return }
             self.closed = true
+            self.timeoutItem?.cancel()
+            self.timeoutItem = nil
             self.handshakeHandler = nil
             self.dataHandler = nil
             self.failureHandler = nil
-            self.conn?.cancel()
+            self.conn?.close()
             self.conn = nil
         }
     }
 }
 
+/// DoH 单次 POST 的完成权与在途请求句柄：超时/响应超限时取消请求，迟到的回调不再生效。
+private final class DoHPostState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var request: HTTP2Request?
+
+    var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
+    }
+
+    func attach(_ req: HTTP2Request) -> Bool {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            req.cancel()
+            return false
+        }
+        request = req
+        lock.unlock()
+        return true
+    }
+
+    /// 抢占唯一完成权；cancelRequest 为 true 时取消仍在途的请求（超时/响应超限）。
+    func finish(cancelRequest: Bool) -> Bool {
+        lock.lock()
+        if finished { lock.unlock(); return false }
+        finished = true
+        let req = request
+        request = nil
+        lock.unlock()
+        if cancelRequest { req?.cancel() }
+        return true
+    }
+}
+
 /// 复用 `HTTP2Client` 的 DoH 会话适配器。
 final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
+    private static let maxResponseBytes = 64 * 1024
     private let client: HTTP2Client
     private let lock = NSLock()
     private var alive = true
@@ -1338,7 +2104,8 @@ final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
             pinnedServerKeyDER: nil, skipVerify: skipVerify,
             allowMissingALPN: false
         ) { queue in
-            H2NWConnectionBridge(host: host, port: port, iface: iface, queue: queue)
+            H2NWConnectionBridge(host: host, port: port, iface: iface,
+                                 queue: queue, skipVerify: skipVerify)
         }
         self.client.onFailure = { [weak self] _ in
             guard let self else { return }
@@ -1366,9 +2133,9 @@ final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
             ("accept", "application/dns-message"),
             ("content-length", "\(body.count)")
         ]
-        let once = Once()
+        let state = DoHPostState()
         let timer = DispatchWorkItem {
-            guard once.claim() else { return }
+            guard state.finish(cancelRequest: true) else { return }
             completion(.failure(DoHHTTP2Error.transport("timeout")))
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
@@ -1376,10 +2143,11 @@ final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
         client.openRequest(headers: headers, endStream: false) { res in
             switch res {
             case .failure(let err):
-                guard once.claim() else { return }
+                guard state.finish(cancelRequest: false) else { return }
                 timer.cancel()
                 completion(.failure(err))
             case .success(let req):
+                guard state.attach(req) else { return }
                 var statusOK = false
                 var respBody = Data()
                 req.install(
@@ -1389,15 +2157,21 @@ final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
                         }
                     },
                     onBody: { chunk in
+                        guard !state.isFinished else { return }
                         respBody.append(chunk)
+                        guard respBody.count > Self.maxResponseBytes else { return }
+                        guard state.finish(cancelRequest: true) else { return }
+                        timer.cancel()
+                        completion(.failure(DoHHTTP2Error.transport(
+                            "响应超过 \(Self.maxResponseBytes) 字节上限")))
                     },
                     onFailure: { err in
-                        guard once.claim() else { return }
+                        guard state.finish(cancelRequest: false) else { return }
                         timer.cancel()
                         completion(.failure(err))
                     },
                     onFinish: {
-                        guard once.claim() else { return }
+                        guard state.finish(cancelRequest: false) else { return }
                         timer.cancel()
                         if statusOK && !respBody.isEmpty {
                             completion(.success(respBody))
@@ -1408,12 +2182,12 @@ final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
                 )
                 req.sendBody(body) { sendErr in
                     if let sendErr {
-                        guard once.claim() else { return }
+                        guard state.finish(cancelRequest: false) else { return }
                         timer.cancel()
                         completion(.failure(sendErr))
                         return
                     }
-                    req.finishSend()
+                    if !state.isFinished { req.finishSend() }
                 }
             }
         }

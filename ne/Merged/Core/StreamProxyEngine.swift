@@ -366,21 +366,34 @@ final class StreamProxyEngine: TunnelEngine {
     /// 不能直接拿它当免费代理。
     var socksUser = ""
     var socksPass = ""
-    /// P3: 用户态 TCP 栈模式（默认 `hev` 灰度；可选 `lwip-direct` 零回环 SOCKS5 直连）。
-    enum TCPStackMode: String { case hev = "hev"; case lwipDirect = "lwip-direct" }
+    /// 用户态 TCP 栈模式：现已统一使用纯 Swift 用户态协议栈（`SwiftTCPStack`）。
+    enum TCPStackMode: String { case hev = "hev"; case lwipDirect = "swift" }
     private static let tcpStackInitLock = NSLock()
-    /// 进程级全局互斥标记：严禁在同一进程内同时初始化 `hev` 与 `lwip-direct`（两者共享同一 `liblwip.a` 全局状态）。
     nonisolated(unsafe) private static var processTCPStack: TCPStackMode?
-    private(set) var tcpStack: TCPStackMode = .hev
+    private(set) var tcpStack: TCPStackMode = .lwipDirect
 
     func setTCPStack(_ mode: String?) {
-        let desired: TCPStackMode = (mode?.lowercased() == TCPStackMode.lwipDirect.rawValue) ? .lwipDirect : .hev
         hevLock.lock(); defer { hevLock.unlock() }
         guard !hevStarting, !running else { return }
-        tcpStack = desired
+        tcpStack = .lwipDirect
     }
 
-    var running = false
+    private let runningLock = NSLock()
+    private var _running = false
+    /// 引擎是否在运行。桥接队列回调与 stop() 并发读写，必须走锁。
+    var running: Bool {
+        get {
+            runningLock.lock(); defer { runningLock.unlock() }
+            return _running
+        }
+        set {
+            runningLock.lock()
+            _running = newValue
+            runningLock.unlock()
+        }
+    }
+    /// 当前持有的用户态 TCP 栈 owner token（hevLock 保护）；仅当前 owner 可停桥。
+    var lwipBridgeToken: LwIPDirectBridge.OwnerToken?
     /// hev / lwip-direct 是否已经启动过（懒启动的一次性标记）
     var hevStarting = false
     let hevLock = NSLock()
@@ -566,6 +579,8 @@ final class StreamProxyEngine: TunnelEngine {
         hevLock.lock()
         let wasHevStarted = hevStarting && tcpStack == .hev
         let wasLwIPDirect = tcpStack == .lwipDirect
+        let bridgeToken = lwipBridgeToken
+        lwipBridgeToken = nil
         running = false
         let listenFD = socksListenFD
         socksListenFD = -1
@@ -577,10 +592,15 @@ final class StreamProxyEngine: TunnelEngine {
         if !wasHevStarted { hevFD = -1 }
         hevLock.unlock()
 
-        if wasLwIPDirect {
-            LwIPDirectBridge.shared.stop()
-        } else if wasHevStarted {
-            hev_socks5_tunnel_quit()
+        // 热更新排空结束的旧实例若已被新实例取代，其 token 已被新 generation 顶掉：
+        // 此时只能收尾本实例的本地状态，不得再改动全局注册表（新实例的拨号器与
+        // 四层隧道自定义拨号器都注册在同一张表里，按策略名全清会误杀新实例）。
+        let bridgeSuperseded = bridgeToken.map {
+            !LwIPDirectBridge.shared.isCurrent($0)
+        } ?? false
+
+        if let bridgeToken, wasLwIPDirect || wasHevStarted {
+            LwIPDirectBridge.shared.stop(bridgeToken)
         }
         if listenFD >= 0 {
             shutdown(listenFD, SHUT_RDWR)
@@ -590,9 +610,14 @@ final class StreamProxyEngine: TunnelEngine {
         if orphanBridgeFD >= 0 { close(orphanBridgeFD) }
         if orphanHevFD >= 0 { close(orphanHevFD) }
         handleLock.lock()
+        let ownPolicies = Array(upstreamFingerprints.keys)
         upstreamFingerprints.removeAll()
         handleLock.unlock()
-        DialerRegistry.shared.removeAll()
+        if !bridgeSuperseded {
+            for policy in ownPolicies {
+                DialerRegistry.shared.unregister(policy: policy)
+            }
+        }
         udpSweep?.cancel()
         udpSweep = nil
         udpLock.lock()
@@ -682,14 +707,38 @@ final class StreamProxyEngine: TunnelEngine {
         }
     }
 
-    /// 判断裸 IP 包是否为 UDP（IPv4 proto=17 或 IPv6 nextHdr=17）。
+    /// 解析 IPv6 传输层协议号与偏移：跳过逐跳（0）、路由（43）、目的选项（60）扩展头，
+    /// 口径与 SwiftTCPStack 的入站解析保持一致。
+    private static func ipv6Transport(of packet: Data) -> (proto: UInt8, offset: Int, totalLen: Int)? {
+        packet.withUnsafeBytes { raw -> (proto: UInt8, offset: Int, totalLen: Int)? in
+            guard raw.count >= 40, (raw[0] >> 4) == 6 else { return nil }
+            let totalLen = 40 + (Int(raw[4]) << 8) + Int(raw[5])
+            guard totalLen <= raw.count else { return nil }
+            var next = raw[6]
+            var off = 40
+            var hops = 0
+            while next == 0 || next == 43 || next == 60 {
+                guard hops < 4, off + 2 <= totalLen else { return nil }
+                let extNext = raw[off]
+                let extLen = (Int(raw[off + 1]) + 1) * 8
+                guard off + extLen <= totalLen else { return nil }
+                next = extNext
+                off += extLen
+                hops += 1
+            }
+            return (next, off, totalLen)
+        }
+    }
+
+    /// 判断裸 IP 包是否为 UDP（IPv4 proto=17 或 IPv6 最终 nextHdr=17，含扩展头）。
     static func isUDPPacket(_ packet: Data) -> Bool {
         guard let first = packet.first else { return false }
         let version = first >> 4
         if version == 4 {
             return packet.count >= 20 && packet[packet.startIndex + 9] == 17
         } else if version == 6 {
-            return packet.count >= 40 && packet[packet.startIndex + 6] == 17
+            guard let transport = Self.ipv6Transport(of: packet) else { return false }
+            return transport.proto == 17
         }
         return false
     }
@@ -708,11 +757,9 @@ final class StreamProxyEngine: TunnelEngine {
             let flags = packet[packet.startIndex + ihl + 13]
             return (flags & 0x02) != 0
         } else if version == 6 {
-            guard packet.count >= 40 else { return true }
-            let nextHdr = packet[packet.startIndex + 6]
-            guard nextHdr == 6 else { return true }
-            guard packet.count >= 54 else { return true }
-            let flags = packet[packet.startIndex + 40 + 13]
+            guard let transport = Self.ipv6Transport(of: packet) else { return true }
+            guard transport.proto == 6, transport.offset + 14 <= transport.totalLen else { return true }
+            let flags = packet[packet.startIndex + transport.offset + 13]
             return (flags & 0x02) != 0
         }
         return true
@@ -751,14 +798,21 @@ final class StreamProxyEngine: TunnelEngine {
         let srcHost: String
         let srcPort: UInt16
         let dstPort: UInt16
+        let ipProto: UInt8
         var dstHost: String?
         if (packet.first ?? 0) >> 4 == 6 {
             guard let hdr = IPv6Prefix.parseHeader(packet),
-                  let sp = hdr.srcPort, let dp = hdr.dstPort else { return }
+                  let transport = Self.ipv6Transport(of: packet),
+                  (transport.proto == 6 || transport.proto == 17),
+                  transport.offset + 4 <= transport.totalLen else { return }
+            let portBase = packet.startIndex + transport.offset
+            let sp = (UInt16(packet[portBase]) << 8) | UInt16(packet[portBase + 1])
+            let dp = (UInt16(packet[portBase + 2]) << 8) | UInt16(packet[portBase + 3])
             key = .ipv6(host: hdr.dst, port: dp)
             srcHost = IPv6Addr.string(hdr.src)
             srcPort = sp
             dstPort = dp
+            ipProto = transport.proto
             if tcpStack == .lwipDirect {
                 dstHost = IPv6Addr.string(hdr.dst)
             }
@@ -769,12 +823,13 @@ final class StreamProxyEngine: TunnelEngine {
             srcHost = IPPrefix.string(hdr.src)
             srcPort = sp
             dstPort = dp
+            ipProto = hdr.proto
             if tcpStack == .lwipDirect {
                 dstHost = IPPrefix.string(hdr.dst)
             }
         }
         if srcPort > 0 {
-            RequestLog.pushSourcePort(srcPort)
+            RequestLog.pushSourcePort(srcPort, proto: ipProto)
         }
         noteHint(key: key, domain: domain, policy: policy, rule: rule, realIP: realIP,
                  source: "\(srcHost):\(srcPort)")
@@ -798,11 +853,11 @@ final class StreamProxyEngine: TunnelEngine {
 
     func health() -> Bool? { !registeredPolicies.isEmpty }
 
-    /// 网络切换或休眠唤醒复位：取消所有代理中继与 UDP 流，并清空各拨号器及 H2 连接池。
+    /// 网络切换或休眠唤醒复位：取消所有中继（含代理与直连）与 UDP 流，并清空各拨号器及 H2 连接池。
     @discardableResult
     func resetForNetworkChange() -> (tcpCancelled: Int, udpClosed: Int) {
-        let tcpNative = NativeRelay.cancelAllProxyRelays()
-        let tcpLocal = ProxyStreamRelay.cancelAllProxyRelays()
+        let tcpNative = NativeRelay.cancelAllRelays()
+        let tcpLocal = ProxyStreamRelay.cancelAllRelays()
         let udpClosed = closeAllUDPFlows()
         DialerRegistry.shared.resetAllPooledConnections()
         TransportLayer.closeAllGRPCPools()

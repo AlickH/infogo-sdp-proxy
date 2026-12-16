@@ -37,6 +37,8 @@ protocol MASQUETransportRequest: AnyObject {
     func sendPayloads(_ payloads: [Data])
     func finishSend()
     func cancel()
+    /// 消费方已实际处理 `count` 字节入站 DATA（含 capsule 封装字节）后回补接收窗口。
+    func acknowledgeConsumed(_ count: Int)
 
     /// 安装数据面处理器；安装前到达的事件会被缓存。
     func install(onBody: @escaping (Data) -> Void,
@@ -665,5 +667,9 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
 
     func cancel() {
         request.cancel()
+    }
+
+    func acknowledgeConsumed(_ count: Int) {
+        // H3 的流控由 QUIC 层自动维护，无需应用层回补。
     }
 }

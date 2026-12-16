@@ -40,7 +40,6 @@ source scripts/selftest-env.sh
 
 ROOT="$PWD"
 D="$ROOT/build/anytls-fingerprint"
-FW="$SELFTEST_TRANSPORT_FW"
 PY="${PYTHON:-python3}"
 OPENSSL="${OPENSSL:-openssl}"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
@@ -98,13 +97,10 @@ wait_for_log() { # file pattern label
 # ── 依赖检查 ─────────────────────────────────────────────────────────
 info "依赖检查"
 command -v "$PY" >/dev/null 2>&1 || fail "缺少 python3"
-command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc"
-command -v clang++ >/dev/null 2>&1 || fail "缺少 clang++"
+command -v swiftc >/dev/null 2>&1 || fail "缺少 swiftc" ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -framework Security 
 command -v "$OPENSSL" >/dev/null 2>&1 || fail "缺少 openssl"
 command -v "$GO" >/dev/null 2>&1 || fail "缺少 go"
 [ -x "$MIHOMO" ] || fail "缺少 mihomo 二进制：${MIHOMO}（可用 MIHOMO=... 覆盖）"
-[ -f "$FW/SDPTransport.framework/SDPTransport" ] \
-    || fail "缺少 SDPTransport：$FW/SDPTransport.framework/SDPTransport"
 
 # ── 1) uTLS Chrome 参考 ClientHello ─────────────────────────────────
 info "编译 uTLS Chrome 参考（metacubex/utls，mihomo v1.19.34 实际依赖；GOPROXY=off）"
@@ -128,20 +124,10 @@ PYREF
 
 # ── 2) 编译生产代码探针 ──────────────────────────────────────────────
 info "编译 AnyTLS 指纹探针（生产 AnyTLSDialer + RealityTLS.mm Chrome 引擎）"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          "${SELFTEST_INCLUDES[@]}"
-          -I "$FW/SDPTransport.framework/Headers")
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Core/BoringTLS.mm \
-    -o "$D/obj/BoringTLS.o" || fail "BoringTLS.mm 编译失败"
 # AnyTLSDialer 的 shadow-tls/restls/jls 选项类型与 chrome 握手都来自 RealityTLS。
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
-    -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
-retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
-    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
-    -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
-    -import-objc-header Tools/TLSCoreSelfTest/bridge.h \
+    -I ne  "${SELFTEST_INCLUDES[@]}" \
     Tools/AnyTLSSelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
@@ -154,11 +140,8 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
     ne/Merged/Core/Diag.swift \
-    "$D/obj/BoringTLS.o" "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
-    -F "$FW" -framework SDPTransport \
-    -framework Network -framework Security -framework Foundation -lc++ \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -o "$BIN" || fail "AnyTLS 指纹探针编译失败"
+    -framework Network -framework Security -framework Foundation  \
+    ne/Proxy/SwiftTLS/*.swift ne/Proxy/Core/BoringTLS.swift ne/Proxy/SwiftQUIC/QUICTLSBridge.swift ne/Proxy/Reality/RealityTLSFingerprints.swift ne/Proxy/Reality/RealityTLSHandshake.swift ne/Proxy/Reality/RealityTLSStream.swift -o "$BIN" || fail "AnyTLS 指纹探针编译失败"
 
 # ── 3) 抓 ClientHello：AnyTLS + chrome vs 默认路径 ──────────────────
 info "抓取线上 ClientHello 原始字节（Python 服务端只收不回）"

@@ -15,16 +15,10 @@ ROOT="$PWD"
 D="$ROOT/build/swift-quic-selftest"
 mkdir -p "$D"
 PY="${QUIC_PYTHON:-python3}"
-FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-FWDIR="$(dirname "$FW")"
 
 if ! "$PY" -c 'import aioquic' 2>/dev/null; then
     echo "缺少 aioquic：$PY -m pip install aioquic（或设置 QUIC_PYTHON）" >&2
     exit 2
-fi
-if [ ! -f "$FW/SDPTransport" ]; then
-    echo "缺少 SDPTransport：$FW" >&2
-    exit 1
 fi
 
 free_udp_port() {
@@ -43,18 +37,15 @@ if [ ! -f "$D/cert.pem" ] || [ ! -f "$D/key.pem" ]; then
         -days 2 -subj "/CN=localhost" >/dev/null 2>&1
 fi
 
-echo "==> 编译 SwiftQUIC 探针"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
-    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
-
-cat > "$D/bridge.h" <<'H'
-#import "QUICTLSBridge.h"
-H
-
+echo "==> 编译 SwiftQUIC 探针（纯 Swift TLS）"
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
-    -import-objc-header "$D/bridge.h" \
-    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/SwiftTLS/SwiftASN1.swift \
+    ne/Proxy/SwiftTLS/SwiftX509.swift \
+    ne/Proxy/SwiftTLS/SwiftTLSTypes.swift \
+    ne/Proxy/SwiftTLS/SwiftTLSECH.swift \
+    ne/Proxy/SwiftTLS/SwiftTLSQUIC.swift \
+    ne/Proxy/SwiftTLS/SwiftTLSX509Bridge.swift \
+    ne/Proxy/SwiftQUIC/QUICTLSBridge.swift \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift \
     ne/Proxy/SwiftQUIC/QUICCrypto.swift \
@@ -70,10 +61,8 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICConnection.swift \
     ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/SwiftQUICSelfTest.swift \
-    "$D/QUICTLSBridge.o" \
-    -F "$FWDIR" -framework SDPTransport \
-    -framework Foundation -framework Network -framework Security -lc++ \
-    -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
+    -framework Foundation -framework Network -framework Security \
+    -o "$D/probe"
 
 SERVER_PID=""
 PROXY_PID=""
